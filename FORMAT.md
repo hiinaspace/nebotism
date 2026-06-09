@@ -26,6 +26,21 @@ pages/<page-id>/
 
 Page IDs are 8-character lowercase-ASCII slugs (e.g. `vwlajnma`).
 
+**Device-acceptance requirements (?)**: a `.nebo` written from scratch is rejected
+by the Kobo unless it mirrors the full structure of a real file.  Every real
+device file observed has, and a minimal hand-built file must include:
+- `pages/<id>/meta.json` per page (`"pageHasContent": true`, `Type: "Raw Content"`,
+  `iink-metadata.renderer.stroker.real-pressure-factor`).
+- `pages/<id>/style.css` (≈20 KB, identical across samples).
+- a **trailing blank page** (213-byte `ink.bink` + its own `page.bdom`/`meta.json`),
+  with `index.bdom` and `rel.json` listing both pages.
+- a content-page `page.bdom` larger than the blank's (extra subtree when the page
+  has strokes).
+- DEFLATE compression on entries (probably not load-bearing but matches real files).
+
+The `scripts/make_variants.py` bisection ladder (V1 re-zip → V5 fully synthetic)
+exists to pinpoint which of these the device actually enforces; see that script.
+
 ### `meta.json`
 
 Top-level keys observed:
@@ -185,18 +200,24 @@ For a stroke with **N** samples:
 ```
 N × i16-LE   X-delta values   (all X deltas, contiguous)
 N × i16-LE   Y-delta values   (all Y deltas, contiguous)
-N × u8       force values     (0–255; observed range 0–7)
+N × u8       force values     (0–255; see force scale below)
 ```
 
 Total: **N × 5 bytes** per stroke.
+
+**Force scale ✓**: per-point pen pressure, 0–255.  On current Kobo Sage exports
+the distribution is bimodal: **~0** for pen hover/lift samples and a steady
+drawing band around **78** (p10 77 / p90 81), with a negligible 255 tail (a few
+pen-up artifact samples at stroke ends).  Used by the brush pressure model (see
+Rendering).
 
 **Decoding**:
 
 ```
 position = anchor  # float32 mm from per-page metadata / compact header
 for each (dx, dy, force) in sample block:
-    position.x += dx × 0.001  # 1 unit = 1 µm = 0.001 mm
-    position.y += dy × 0.001
+    position.x += dx × 0.002  # 1 unit = 2 µm = 0.002 mm
+    position.y += dy × 0.002
     emit Point(position.x, position.y, force)
 ```
 
@@ -204,8 +225,10 @@ The **anchor** is the pen-down (first) position of the stroke in mm.
 Delta values are signed int16; negative ΔX = moving left, negative ΔY = moving up
 (Y increases downward, origin at top-left of page).
 
-**Quantization**: values are multiples of approximately 42–43 units
-(= 127/3 ≈ 42.33 µm ≈ 0.5 × 25.4/300 mm ≈ half a pixel at 300 dpi).
+**Delta scale ✓**: 1 int16 unit = **0.002 mm** (2 µm). Originally measured as
+0.001 mm but corrected against device GT exports — 0.002 raises stroke-widths
+coverage 53%→75% and trolleytest 65%→81%. Do not change without re-running the
+full test suite and the GT coverage harness.
 
 #### Multi-stroke pages
 
@@ -250,6 +273,15 @@ No force or time values; no anchor.  Type-F strokes appear interleaved with
 type-B strokes throughout the file and are distinguished by trying to decode the
 bytes after the magic as absolute coordinates rather than as a type-B anchor.
 
+**Type-F trailer ✓**: each type-F record is immediately followed by a trailer of
+`Nₖ × u32` zero bytes, then `Nₖ × u32-LE` monotonically increasing timestamps
+(milliseconds), then ~2 extra u32s, before the next record's prefix.  (Verified
+in trolleytest: an F record with N=604 is followed by a 4844-byte trailer —
+2420 zero bytes then ascending u32 ms values 117, 120, 124…)  Type-B records in
+the same file carry no such trailer.  The decoder does not need to parse the
+trailer — the magic-marker scan skips it — but it explains the "gaps" between
+type-F stroke data regions.
+
 **Detection heuristic**: when 0x490c is found at position P, first attempt
 type-B (header at P−16).  If type-B is invalid (bad anchor, or P−16 < scan
 position), attempt type-F: check P+2=0x0000, 1 ≤ u32(P+4) ≤ 10000, all
@@ -288,13 +320,60 @@ Follows all stroke data. Structure (observed, partially confirmed):
 1. 7-byte header: `00 00 00 10 00 00 00`, immediately followed by the 16-byte
    ASCII label `active-pen-input`.  The 7-byte prefix can appear by coincidence
    inside stroke force data; the full 23-byte prefix is unique and must be used
-   as the boundary marker ✓.
-2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
-3. Binary label entries: each = `u32-LE type, u32-LE flags, u32-LE name_len, <name>, …`
+   as the boundary marker ✓.  The `00 00 00 10` is a big-endian length (16) for
+   the `active-pen-input` key — the section is a key/value envelope.
 
-   **Per-stroke style labels ✓**: One label entry per stroke (simple pages) or one label
-   per recognition group (complex/presentation pages), in stroke order, of the form
-   `<tool>-<width_idx>-<color_idx>`.  These encode the pen style used for each stroke.
+   **Multiple groups ✓**: complex pages contain **several** `active-pen-input`
+   markers, one per pen-style session (a contiguous run of strokes drawn before
+   the next tool/width/color switch).  effectiveslop pages have 2–4 markers each;
+   simple pages and trolleytest have exactly 1.  The *first* marker bounds the
+   stroke-data region; the others appear later inside the recognition section.
+
+2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
+3. Binary entries.  The corrected entry layout (from hexdumps of effectiveslop
+   `qkaosuum`/`ttohctmp`) is a stream of 16-byte reference records plus named
+   entries:
+
+   ```
+   Reference record (16 bytes), repeated:
+     u32-LE  A          (index-like field; see caveat)
+     u32-LE  0x00000003 (constant type tag)
+     u32-LE  B          (index-like field)
+     2 bytes 0x05 0xFF  typed-ref marker
+     u16-LE  ref_id     (entry id, e.g. 0x1f, 0x3c…)
+
+   Named entry:
+     u32-LE  0x00000001
+     u32-LE  0x00000003
+     u32-LE  <val>
+     2 bytes 0x05 0xFF
+     u16-LE  ref_id
+     u32-LE  <val>
+     u32-LE  0
+     u32-LE  0x0000000c
+     u32-LE  entry_id   (increments across the section)
+     u32-LE  0
+     u32-LE  name_len
+     <name_len bytes>   ASCII name
+   ```
+
+   `05 ff` is a typed-reference marker (`05 ff 71 00`, `05 ff 1d 00`, …).  The
+   per-page JSON blob's `DWTagId` matches one of these entry ids.
+
+   **Per-stroke style labels ✓**: each group emits one `<tool>-<width_idx>-<color_idx>`
+   named entry giving that session's pen style.  These encode the pen style of the
+   strokes drawn in that session.
+
+   **Group → stroke partition is NOT recoverably encoded (?)**: the reference
+   records reference stroke indices, but they repeat (~13× per group) and the
+   index sets of different groups overlap almost completely — they are not a clean
+   per-stroke partition and no reliable count-per-group field was found.  The
+   compact stroke headers carry an incrementing offset/id, not a group tag.  The
+   decoder therefore applies labels positionally (stroke *i* ← label *i*) and lets
+   excess strokes inherit the **last** label, which captures the dominant trailing
+   session/shade (e.g. effectiveslop page 2's majority gray-134).  Per-stroke color
+   on genuinely mixed-shade pages (verified real: one page has 38k black + 51k
+   gray-134 ink pixels) is a known limitation.
 
    Observed tool types:
    | Tool | Description |
@@ -325,8 +404,9 @@ Follows all stroke data. Structure (observed, partially confirmed):
    encoded in the label; highlighter strokes are opaque on the e-ink device.
 
    **Complex pages**: presentation-style `.nebo` files typically emit far fewer labels
-   than strokes.  Labels mark only style-change points; unlabeled strokes inherit the
-   first (dominant) label's style.
+   than strokes (one per pen session, not one per stroke).  The decoder assigns label
+   *i* to stroke *i* and lets remaining strokes inherit the **last** label (see the
+   group-partition caveat above).
 
    Other labels in the section (uppercase, no digit suffix) are document-level:
    `LAYOUT_STROKES`, `INPUT`, `NON_TEXT_STROKES`, `DIAGRAM`.
@@ -359,12 +439,42 @@ For raster: multiply by `dpi / 25.4` to get pixels.
 
 ---
 
+## Rendering
+
+`src/nebo/render/png.py` rasterizes pages to match device GT PNG exports
+(2480×3307 px for a 121.92×162.56 mm page ≈ 20.34 px/mm).
+
+- **ballpoint / fountain**: solid `draw.line(joint="curve")` with round caps.
+- **highlighter / calligraphic**: tilted-ellipse stamp chains (45°).
+- **brush**: round stamp chain with **per-point, force-modulated width** ✓.
+
+**Brush pressure model ✓**: the per-point width is
+
+```
+frac = clamp(0.442 × force / 78, 0.15, 0.70)
+width_mm = nominal_width_mm × frac
+```
+
+Calibrated from effectiveslop GT page 1: `brush-2-0` (nominal 2.0 mm) inks
+18 px ≈ 0.885 mm at the steady drawing force ~78 → fraction 0.442.  The floor
+keeps force-0 hover samples as thin connectors (never erasing the path); the
+ceiling stops the rare 255-tail artifacts from blooming into full-width blobs.
+Per-point stamps are cached at quantized diameters.
+
+The synthetic generators (`gen_nebo.py`, `make_variants.py`) write strokes with
+force 78 so round-tripped brush strokes render at the calibrated width.
+
+`brush`/`calligraphic`/`fountain` width tables are still calibrated guesses;
+only `ballpoint` and `highlighter` widths were GT-measured.
+
 ## Known unknowns
 
 - Exact structure of the BDOM node tree beyond page-ID extraction.
 - Exact layout of the recognition section binary envelope.
 - Meaning of bytes 176–188 in the per-page metadata block.
-- Force values: observed 0–7 on simple single-stroke pages; observed 0–128 on complex presentation pages (device-dependent scale, often a constant value per stroke).
+- Force values: characterized as bimodal (~0 hover, ~78 drawing, 255 tail) on
+  current Kobo Sage exports — see *Force scale* above.  Older/other-device samples
+  reportedly showed a 0–7 range; the absolute scale may be device-dependent.
 - Channel definition field semantics for `range[0]` and `range[1]`.
 - Contents of the 80-byte preamble.
 - Highlight and lasso stroke encoding (not tested with simple samples).
