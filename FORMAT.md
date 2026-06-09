@@ -261,11 +261,23 @@ Follows all stroke data. Structure (observed, partially confirmed):
    as the boundary marker ✓.
 2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
 3. Binary label entries: each = `u32-LE type, u32-LE flags, u32-LE name_len, <name>, …`
-   - `ballpoint-1-0`
-   - `LAYOUT_STROKES`
-   - `INPUT`
-   - `NON_TEXT_STROKES`
-   - `DIAGRAM`
+
+   **Per-stroke style labels ✓**: One label entry per stroke, in stroke order, of the
+   form `<tool>-<width_idx>-<color_idx>`.  These encode the pen style used for each stroke.
+
+   Observed tool types:
+   | Tool | Description |
+   |------|-------------|
+   | `ballpoint` | Standard ballpoint pen |
+   | `brush` | Brush pen (FeltPen-style) |
+   | `highlighter` | Highlighter (semi-transparent) |
+
+   Width index 0–4 maps to Extra Fine → Extra Bold.  Index 1 ≈ 0.35 mm (confirmed by
+   `PenStyleUtils.cpp` comment in `style.css`).  Color index 0–4 maps to a fixed
+   per-tool palette (0 = black for ink tools; varies for highlighter).
+
+   Other labels in the section (uppercase, no digit suffix) are document-level:
+   `LAYOUT_STROKES`, `INPUT`, `NON_TEXT_STROKES`, `DIAGRAM`.
 4. A size-prefixed JSON blob:
    ```json
    {

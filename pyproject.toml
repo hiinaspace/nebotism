@@ -37,3 +37,8 @@ quote-style = "double"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nebo"]
+
+[dependency-groups]
+dev = [
+    "pillow>=12.2.0",
+]

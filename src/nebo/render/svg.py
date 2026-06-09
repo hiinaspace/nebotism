@@ -4,9 +4,24 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 
-from nebo.model import DeviceGeometry, Page
+from nebo.model import DeviceGeometry, Page, Stroke
 
 _SVG_NS = "http://www.w3.org/2000/svg"
+
+
+def _stroke_css(stroke: Stroke) -> dict[str, str]:
+    """Return SVG presentation attributes for a stroke."""
+    r, g, b, a = stroke.color
+    color_hex = f"#{r:02x}{g:02x}{b:02x}"
+    attrs: dict[str, str] = {
+        "stroke": color_hex,
+        "stroke-width": f"{stroke.width_mm:.4f}",
+        "stroke-linecap": "round",
+        "stroke-linejoin": "round",
+    }
+    if a < 255:
+        attrs["stroke-opacity"] = f"{a / 255:.4f}"
+    return attrs
 
 
 def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
@@ -39,13 +54,14 @@ def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
             # Single-point stroke: render as a small circle.
             if stroke.points:
                 p = stroke.points[0]
+                r, g, b, _ = stroke.color
                 ET.SubElement(
                     root,
                     "circle",
                     cx=f"{p.x:.4f}",
                     cy=f"{p.y:.4f}",
-                    r="0.3",
-                    fill="black",
+                    r=f"{stroke.width_mm / 2:.4f}",
+                    fill=f"#{r:02x}{g:02x}{b:02x}",
                 )
             continue
 
@@ -58,8 +74,7 @@ def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
             "path",
             d=" ".join(d_parts),
             fill="none",
-            stroke="black",
-            **{"stroke-width": "0.4", "stroke-linecap": "round", "stroke-linejoin": "round"},
+            **_stroke_css(stroke),
         )
 
     ET.indent(root, space="  ")

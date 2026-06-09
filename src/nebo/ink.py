@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 
 from nebo.model import Point, Stroke
@@ -21,6 +22,60 @@ _RECOG_MARKER = b"\x00\x00\x00\x10\x00\x00\x00active-pen-input"
 # Maximum reasonable delta per sample (10 mm).  Values beyond this appear as
 # metadata/footer bytes appended to some strokes and must be discarded.
 _MAX_DELTA: int = 10_000
+
+# Regex to match per-stroke style labels in the recognition section.
+# Format: <tool>-<width_idx>-<color_idx>, e.g. "ballpoint-1-0", "highlighter-4-2".
+_LABEL_RE = re.compile(rb"([a-z]+(?:-[a-z]+)*)-(\d+)-(\d+)")
+
+# Pen widths in mm (indices 0–4, Extra Fine → Extra Bold).
+# Measured from device GT exports at 100 DPI (scale 20.34 px/mm).
+_BALLPOINT_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
+_BRUSH_WIDTHS: list[float] = [0.5, 1.0, 2.0, 4.0, 8.0]
+_HIGHLIGHTER_WIDTHS: list[float] = [1.8, 2.8, 4.5, 5.2, 6.5]
+_CALLIGRAPHIC_WIDTHS: list[float] = [0.3, 0.6, 1.0, 2.0, 3.5]
+_FOUNTAIN_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
+
+# Ink color palette measured from device GT PNG exports (Kobo Sage = grayscale e-ink).
+# RGBA, alpha=255 (opaque). Same grayscale shades used by all pen/highlight tools.
+_INK_COLORS: list[tuple[int, int, int, int]] = [
+    (0,   0,   0,   255),  # 0: Black
+    (82,  82,  82,  255),  # 1: Dark gray
+    (134, 134, 134, 255),  # 2: Medium gray
+    (178, 178, 178, 255),  # 3: Light gray
+    (218, 218, 218, 255),  # 4: Very light gray
+]
+
+
+_TOOL_WIDTHS: dict[str, list[float]] = {
+    "ballpoint": _BALLPOINT_WIDTHS,
+    "brush": _BRUSH_WIDTHS,
+    "highlighter": _HIGHLIGHTER_WIDTHS,
+    "calligraphic": _CALLIGRAPHIC_WIDTHS,
+    "fountain": _FOUNTAIN_WIDTHS,
+}
+
+
+def _style_from_label(tool: str, width_idx: int, color_idx: int) -> tuple[float, tuple[int, int, int, int]]:
+    """Return (width_mm, rgba) from a parsed recognition label."""
+    widths = _TOOL_WIDTHS.get(tool, _BALLPOINT_WIDTHS)
+    w = widths[width_idx] if 0 <= width_idx < len(widths) else widths[-1]
+    c = _INK_COLORS[color_idx] if 0 <= color_idx < len(_INK_COLORS) else _INK_COLORS[0]
+    return w, c
+
+
+def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
+    """Parse per-stroke style labels from the recognition section and apply to strokes."""
+    section = data[recog_start:]
+    stroke_styles: list[tuple[str, int, int]] = []
+    for m in _LABEL_RE.finditer(section):
+        tool = m.group(1).decode("ascii")
+        stroke_styles.append((tool, int(m.group(2)), int(m.group(3))))
+
+    for i, stroke in enumerate(strokes):
+        if i < len(stroke_styles):
+            tool, w_idx, c_idx = stroke_styles[i]
+            stroke.tool = tool
+            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
 
 
 def decode_ink(data: bytes) -> list[Stroke]:
@@ -92,6 +147,9 @@ def decode_ink(data: bytes) -> list[Stroke]:
                 pos = magic_idx + 1
         else:
             pos = magic_idx + 1
+
+    if recog_start < len(data):
+        _apply_recog_labels(strokes, data, recog_start)
 
     return strokes
 

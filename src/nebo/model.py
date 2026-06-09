@@ -15,6 +15,10 @@ class Point:
 @dataclass
 class Stroke:
     points: list[Point] = field(default_factory=list)
+    # Per-stroke style from recognition section labels (e.g. "ballpoint-1-0")
+    color: tuple[int, int, int, int] = (0, 0, 0, 255)  # RGBA 0-255
+    width_mm: float = 0.4  # stroke width in mm
+    tool: str = "ballpoint"  # tool type from label
 
 
 @dataclass
