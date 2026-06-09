@@ -12,6 +12,7 @@ import click
 from nebo.bdom import parse_page_ids
 from nebo.container import load_document
 from nebo.metadata import parse_geometry, parse_meta_json
+from nebo.render.png import GT_PX_PER_MM, page_to_png
 from nebo.render.svg import page_to_svg
 
 
@@ -66,9 +67,10 @@ def inspect(path: str, as_json: bool) -> None:
 
 @cli.command()
 @click.argument("path", type=click.Path(exists=True))
-@click.option("--to", "fmt", type=click.Choice(["svg"]), default="svg", show_default=True)
+@click.option("--to", "fmt", type=click.Choice(["svg", "png"]), default="svg", show_default=True)
 @click.option("--out", "-o", default=None, help="Output directory (default: current dir).")
-def convert(path: str, fmt: str, out: str | None) -> None:
+@click.option("--dpi", default=None, type=float, help="PNG output DPI (default: GT scale ~517).")
+def convert(path: str, fmt: str, out: str | None, dpi: float | None) -> None:
     """Convert a .nebo file to the specified format."""
     outdir = out or "."
     os.makedirs(outdir, exist_ok=True)
@@ -90,6 +92,21 @@ def convert(path: str, fmt: str, out: str | None) -> None:
                 with open(outfile, "w", encoding="utf-8") as f:
                     f.write(svg_text)
                 click.echo(outfile)
+
+    elif fmt == "png":
+        px_per_mm = (dpi / 25.4) if dpi else GT_PX_PER_MM
+        if len(doc.pages) == 1:
+            img = page_to_png(doc.pages[0], doc.geometry, px_per_mm=px_per_mm)
+            outfile = os.path.join(outdir, f"{stem}.png")
+            img.save(outfile)
+            click.echo(outfile)
+        else:
+            for i, page in enumerate(doc.pages, 1):
+                img = page_to_png(page, doc.geometry, px_per_mm=px_per_mm)
+                outfile = os.path.join(outdir, f"{stem}-page{i}.png")
+                img.save(outfile)
+                click.echo(outfile)
+
     else:
         click.echo(f"Unsupported format: {fmt}", err=True)
         sys.exit(1)
