@@ -66,10 +66,11 @@ def _style_from_label(tool: str, width_idx: int, color_idx: int) -> tuple[float,
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
     """Parse per-stroke style labels from the recognition section and apply to strokes.
 
-    Simple pages have one label per stroke. Complex/presentation pages have far fewer
-    labels than strokes (the iink engine labels recognition groups, not individual strokes).
-    For unlabeled tail strokes, propagate the last seen label forward so complex pages
-    render with the correct pen tool rather than the default ballpoint fallback.
+    Simple pages have one label per group (one active-pen-input session per tool switch).
+    When #labels == #strokes the mapping is 1:1.  When fewer labels than strokes exist,
+    the labels mark style-change boundaries: stroke i gets label i if i < #labels, then
+    all remaining strokes inherit the LAST seen label (the most recently drawn session,
+    which tends to dominate multi-session pages like effectiveslop).
     """
     section = data[recog_start:]
     stroke_styles: list[tuple[str, int, int]] = []
@@ -80,12 +81,9 @@ def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) ->
     if not stroke_styles:
         return
 
-    # Complex/presentation pages label only a few style-change points; the first label
-    # is always the dominant style.  Unlabeled tail strokes inherit it rather than
-    # defaulting to ballpoint.
-    first_style = stroke_styles[0]
+    last_style = stroke_styles[-1]
     for i, stroke in enumerate(strokes):
-        tool, w_idx, c_idx = stroke_styles[i] if i < len(stroke_styles) else first_style
+        tool, w_idx, c_idx = stroke_styles[i] if i < len(stroke_styles) else last_style
         stroke.tool = tool
         stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
 
