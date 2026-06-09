@@ -1,0 +1,95 @@
+"""Tests for BINK ink decoder."""
+
+from __future__ import annotations
+
+import zipfile
+from pathlib import Path
+
+from nebo.ink import decode_ink
+
+SAMPLES = Path(__file__).parent.parent / "samples"
+
+
+def read_bink(nebo_path: str, page_id: str) -> bytes:
+    with zipfile.ZipFile(SAMPLES / nebo_path) as z:
+        return z.read(f"pages/{page_id}/ink.bink")
+
+
+class TestHorizontalLine:
+    def test_one_stroke(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "vwlajnma"))
+        assert len(strokes) == 1
+
+    def test_sample_count(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "vwlajnma"))
+        assert len(strokes[0].points) == 182
+
+    def test_approximately_horizontal(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "vwlajnma"))
+        ys = [p.y for p in strokes[0].points]
+        assert max(ys) - min(ys) < 5.0, "Y spread should be < 5mm for horizontal line"
+
+    def test_x_range(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "vwlajnma"))
+        xs = [p.x for p in strokes[0].points]
+        assert max(xs) - min(xs) > 30.0, "X span should be > 30mm"
+
+    def test_in_page_bounds(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "vwlajnma"))
+        for pt in strokes[0].points:
+            assert 0 <= pt.x <= 122, f"X out of bounds: {pt.x}"
+            assert 0 <= pt.y <= 163, f"Y out of bounds: {pt.y}"
+
+
+class TestVerticalLine:
+    def test_approximately_vertical(self):
+        strokes = decode_ink(read_bink("one vertical line.nebo", "somrrhad"))
+        assert len(strokes) == 1
+        xs = [p.x for p in strokes[0].points]
+        assert max(xs) - min(xs) < 5.0, "X spread should be < 5mm for vertical line"
+
+    def test_y_range(self):
+        strokes = decode_ink(read_bink("one vertical line.nebo", "somrrhad"))
+        ys = [p.y for p in strokes[0].points]
+        assert max(ys) - min(ys) > 30.0, "Y span should be > 30mm"
+
+
+class TestDot:
+    def test_one_stroke(self):
+        strokes = decode_ink(read_bink("one dot.nebo", "dvwebtwh"))
+        assert len(strokes) == 1
+
+    def test_dot_position(self):
+        strokes = decode_ink(read_bink("one dot.nebo", "dvwebtwh"))
+        pts = strokes[0].points
+        xs = [p.x for p in pts]
+        ys = [p.y for p in pts]
+        # Dot is at approximately (60.6, 82.0)mm
+        assert abs(sum(xs) / len(xs) - 60.6) < 1.0
+        assert abs(sum(ys) / len(ys) - 82.0) < 1.0
+
+    def test_dot_is_small(self):
+        strokes = decode_ink(read_bink("one dot.nebo", "dvwebtwh"))
+        pts = strokes[0].points
+        xs = [p.x for p in pts]
+        ys = [p.y for p in pts]
+        assert max(xs) - min(xs) < 2.0, "Dot span should be < 2mm"
+        assert max(ys) - min(ys) < 2.0, "Dot span should be < 2mm"
+
+
+class TestTwoStrokes:
+    def test_two_strokes(self):
+        strokes = decode_ink(read_bink("two strokes.nebo", "wlkkfvjf"))
+        assert len(strokes) == 2
+
+    def test_different_y_positions(self):
+        strokes = decode_ink(read_bink("two strokes.nebo", "wlkkfvjf"))
+        y1 = sum(p.y for p in strokes[0].points) / len(strokes[0].points)
+        y2 = sum(p.y for p in strokes[1].points) / len(strokes[1].points)
+        assert abs(y1 - y2) > 50, "Two strokes should be at different Y positions"
+
+
+class TestBlankPage:
+    def test_blank_page_no_strokes(self):
+        strokes = decode_ink(read_bink("one horizontal line.nebo", "mkucdyef"))
+        assert strokes == []
