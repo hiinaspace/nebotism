@@ -2,7 +2,7 @@
 
 Rendering strategy:
   - ballpoint / fountain: Pillow draw.line with round joins and caps — fully solid.
-  - brush: round stamp chain (pressure-modulated width planned for later).
+  - brush: round stamp chain with per-point, force-modulated width.
   - highlighter: tilted ellipse stamps at 45° (NE-SW).
   - calligraphic: tilted ellipse stamps at 45° (NE-SW).
 """
@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 from PIL import Image, ImageDraw
 
-from nebo.model import DeviceGeometry, Page, Stroke
+from nebo.model import DeviceGeometry, Page, Point, Stroke
 
 # GT-scale for Kobo Sage pages (2480×3307 px for 121.92×162.56 mm page).
 GT_PX_PER_MM: float = 2480 / (1440 / 300 * 25.4)  # ≈ 20.34
@@ -86,6 +86,88 @@ def _paste_at(canvas: Image.Image, stamp: Image.Image, x: float, y: float) -> No
     px = int(round(x)) - sw // 2
     py = int(round(y)) - sh // 2
     canvas.paste(stamp, (px, py), mask=stamp)
+
+
+# --- Pressure model (brush) ------------------------------------------------
+# Tools whose stroke width is modulated by per-point pen force.
+_PRESSURE_TOOLS = frozenset({"brush"})
+
+# Brush force in device exports is essentially bimodal: ~0 for pen hover/lift
+# samples and a steady drawing band around 78, with a negligible 255 tail (a few
+# pen-up artifact samples at stroke ends).  Measured from effectiveslop GT page 1:
+# brush-2-0 (nominal 2.0 mm) inks 18 px ≈ 0.885 mm at force ~78 → width fraction
+# 0.442.  Model the per-point width as linear in force, clamped:
+#   frac = clamp(_REF_FRAC * force / _FORCE_REF, _MIN_FRAC, _MAX_FRAC)
+# The floor keeps hover samples as thin connectors (never erasing the path); the
+# ceiling stops rare 255-tail artifacts from blooming into full-nominal blobs.
+_FORCE_REF: float = 78.0
+_REF_FRAC: float = 0.442
+_MIN_FRAC: float = 0.15
+_MAX_FRAC: float = 0.70
+
+# Quantize per-point stamp diameters to this many px when caching stamps, so a
+# pressure stroke reuses a handful of stamp images instead of one per point.
+_DIAM_QUANT_PX: float = 1.0
+
+
+def _pressure_frac(force: int) -> float:
+    frac = _REF_FRAC * force / _FORCE_REF
+    if frac < _MIN_FRAC:
+        return _MIN_FRAC
+    if frac > _MAX_FRAC:
+        return _MAX_FRAC
+    return frac
+
+
+def _quantized_round_stamp(
+    diam_px: float,
+    color: tuple[int, int, int, int],
+    cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image],
+) -> Image.Image:
+    key = (max(2, int(round(diam_px / _DIAM_QUANT_PX)) * int(_DIAM_QUANT_PX)), color)
+    stamp = cache.get(key)
+    if stamp is None:
+        stamp = _make_round_stamp(float(key[0]), color)
+        cache[key] = stamp
+    return stamp
+
+
+def _render_pressure_stroke(
+    canvas: Image.Image,
+    stroke: Stroke,
+    nominal_w_mm: float,
+    color: tuple[int, int, int, int],
+    px_per_mm: float,
+    cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image],
+) -> None:
+    """Render a brush stroke with per-point, force-modulated stamp width."""
+    pts = stroke.points
+    if not pts:
+        return
+
+    def w_px(p: Point) -> float:
+        return nominal_w_mm * _pressure_frac(p.force) * px_per_mm
+
+    def stamp_at(xm: float, ym: float, d_px: float) -> None:
+        stamp = _quantized_round_stamp(d_px, color, cache)
+        _paste_at(canvas, stamp, xm * px_per_mm, ym * px_per_mm)
+
+    stamp_at(pts[0].x, pts[0].y, w_px(pts[0]))
+    for i in range(1, len(pts)):
+        p0, p1 = pts[i - 1], pts[i]
+        dx = (p1.x - p0.x) * px_per_mm
+        dy = (p1.y - p0.y) * px_per_mm
+        dist = math.hypot(dx, dy)
+        w0, w1 = w_px(p0), w_px(p1)
+        step = max(1.0, min(w0, w1) * 0.4)
+        n = max(1, int(math.ceil(dist / step)))
+        for j in range(1, n + 1):
+            t = j / n
+            stamp_at(
+                p0.x + t * (p1.x - p0.x),
+                p0.y + t * (p1.y - p0.y),
+                w0 + t * (w1 - w0),
+            )
 
 
 def _render_stamp_stroke(
@@ -161,6 +243,7 @@ def page_to_png(
     draw = ImageDraw.Draw(canvas)
 
     stamp_cache: dict[_StampKey, tuple[Image.Image, float]] = {}
+    pressure_cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image] = {}
 
     for stroke in page.strokes:
         if not stroke.points:
@@ -170,6 +253,10 @@ def page_to_png(
 
         if stroke.tool in _LINE_TOOLS:
             _render_line_stroke(draw, stroke, color, w_px, px_per_mm)
+        elif stroke.tool in _PRESSURE_TOOLS:
+            _render_pressure_stroke(
+                canvas, stroke, stroke.width_mm, color, px_per_mm, pressure_cache
+            )
         else:
             key = _StampKey(stroke.tool, stroke.width_mm, color)
             if key not in stamp_cache:

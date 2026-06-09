@@ -118,7 +118,9 @@ _CELL_H = (_HEIGHT_MM - _MARGIN_TOP  - 4.0) / (_N_TOOL_ROWS + 1)
 
 _STROKE_LEN_MM  = 16.0
 _STROKE_SAMPLES = 50
-_STROKE_FORCE   = 5
+# Steady drawing force matching real device exports (~78); the renderer's brush
+# pressure model treats this as the calibrated full-width force.
+_STROKE_FORCE   = 78
 
 _DX_PER_SAMPLE = int(round(_STROKE_LEN_MM / _STROKE_SAMPLES / 0.002))
 _DY_PER_SAMPLE = 0
