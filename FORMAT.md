@@ -205,8 +205,7 @@ Delta values are signed int16; negative ΔX = moving left, negative ΔY = moving
 
 #### Multi-stroke pages
 
-When byte 173 (stroke count) > 1, each stroke after the first is preceded
-by a **30-byte compact header**:
+Additional strokes each have a **30-byte compact header**:
 
 ```
 Offset  Size   Type      Content
@@ -214,7 +213,8 @@ Offset  Size   Type      Content
 +4      2      bytes     Observed 0x0000
 +6      4      f32-LE    Anchor X (mm)
 +10     4      f32-LE    Anchor Y (mm)
-+14     4      bytes     Session/event identifier
++14     2      bytes     Session/event identifier (first 2 bytes)
++16     2      bytes     0x49 0x0c — type-B header magic marker ✓
 +18     2      bytes     Observed 0x0000
 +20     2      u16-LE    Sample count Nₖ
 +22     4      bytes     Observed 0x00000000
@@ -225,12 +225,41 @@ Offset  Size   Type      Content
 Immediately after the 30-byte header: Nₖ × 5 bytes of coordinate data
 using the same block-layout delta encoding as stroke 1.
 
+**Reliable decoding for complex pages (many strokes):**
+
+Byte 173 (`stroke count`) is **unreliable** for pages with more than ~10
+strokes. Pages with 100–250 strokes have been observed where byte 173 is
+wrong or encodes something else entirely. Per-page metadata for the first
+stroke (ax at 189, ay at 193, n at 203) may also be garbage on complex
+pages (zero/NaN anchors, inflated sample counts from corrupted metadata).
+
+The robust approach is to **scan for compact headers using the magic marker**:
+
+1. Locate the recognition-section boundary:
+   `recog_start = data.find(b'\x00\x00\x00\x10\x00\x00\x00', 213)`
+2. Decode first stroke from per-page metadata if n > 0 and anchor is not
+   NaN; verify decoded points stay within ±300 mm (reject if corrupted).
+3. Scan forward: `find(b'\x49\x0c', pos + 16)` gives `magic_idx`; candidate
+   header starts at `magic_idx − 16`. Accept if:
+   - anchor (ax, ay) is valid float, within −5…165 mm / −5…215 mm
+   - at least one of |ax| > 0.5 or |ay| > 0.5 (rejects zero-filled regions)
+   - 1 ≤ n ≤ 10000
+   - header + 30 + n × 5 ≤ recog_start
+4. On match: decode stroke, advance `pos` to end of stroke data.
+   On no match: advance `pos` past the found magic bytes and retry.
+
+Chain breaks (e.g. 12-byte `ff ff ff ff …` separators between stroke
+groups) are handled automatically — the scan skips non-header bytes.
+
 ### Recognition section
 
 Follows all stroke data. Structure (observed, partially confirmed):
 
-1. 7-byte header: `00 00 00 10 00 00 00` (purpose unknown)
-2. Label `active-pen-input` (16 bytes)
+1. 7-byte header: `00 00 00 10 00 00 00`, immediately followed by the 16-byte
+   ASCII label `active-pen-input`.  The 7-byte prefix can appear by coincidence
+   inside stroke force data; the full 23-byte prefix is unique and must be used
+   as the boundary marker ✓.
+2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
 3. Binary label entries: each = `u32-LE type, u32-LE flags, u32-LE name_len, <name>, …`
    - `ballpoint-1-0`
    - `LAYOUT_STROKES`
@@ -271,9 +300,27 @@ For raster: multiply by `dpi / 25.4` to get pixels.
 - Exact structure of the BDOM node tree beyond page-ID extraction.
 - Exact layout of the recognition section binary envelope.
 - Meaning of bytes 176–188 in the per-page metadata block.
-- Whether force values (observed 0–7) are quantized or if the u8 is only partially used.
+- Force values: observed 0–7 on simple single-stroke pages; observed 0–128 on complex presentation pages (device-dependent scale, often a constant value per stroke).
 - Channel definition field semantics for `range[0]` and `range[1]`.
 - Contents of the 80-byte preamble.
 - Highlight and lasso stroke encoding (not tested with simple samples).
 - Multi-page documents with more than 2 content pages.
 - Recognised-text strokes (typed/handwriting-converted text).
+
+## Metadata footer on complex-document strokes
+
+On multi-stroke pages from complex documents (presentations, annotated slides)
+each compact-header stroke carries an appended **6-sample footer** not present
+in simple single-stroke pages:
+
+- Samples **n−6 … n−4**: force = 0 (pen-up / lift-off), small deltas.
+- Samples **n−3 … n−1**: large Δy values (≈ 19 000–21 000 units = 19–21 mm),
+  variable force (first sample typically force = 128).
+
+The Δy values are caused by force-byte values from adjacent stroke data being
+mis-read as Y-delta bytes; they are not real pen movement.
+
+**Decoding rule**: stop accumulating points at the first sample **after sample
+0** where |Δx| > 10 000 units or |Δy| > 10 000 units.  Sample 0 is exempt
+because per-page-metadata strokes legitimately use a zero anchor with a large
+initial displacement to encode dot/tap positions.

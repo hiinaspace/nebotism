@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import math
 import struct
 
 from nebo.model import Point, Stroke
 
 # mm per int16 delta unit for freedraw strokes
 _DELTA_SCALE: float = 0.001
+
+# Magic bytes at offset +16 of every valid compact stroke header.
+_HDR_MAGIC = b"\x49\x0c"
+
+# Recognition-section marker (23-byte unique prefix).  The 7-byte core alone
+# can appear by coincidence inside stroke force data; the label that immediately
+# follows it never does.
+_RECOG_MARKER = b"\x00\x00\x00\x10\x00\x00\x00active-pen-input"
+
+# Maximum reasonable delta per sample (10 mm).  Values beyond this appear as
+# metadata/footer bytes appended to some strokes and must be discarded.
+_MAX_DELTA: int = 10_000
 
 
 def decode_ink(data: bytes) -> list[Stroke]:
@@ -25,26 +38,60 @@ def decode_ink(data: bytes) -> list[Stroke]:
     if count_or_anchor_y < 100:
         return [_decode_dot(data)]
 
-    stroke_count = data[173]
+    # Find recognition section to bound the stroke data region.
+    recog_start = data.find(_RECOG_MARKER, 213)
+    if recog_start < 0:
+        recog_start = len(data)
+
     strokes: list[Stroke] = []
 
-    # First stroke: header in the per-page metadata block (bytes 168-212).
+    # First stroke: anchor and sample count are in the per-page metadata block.
     ax = struct.unpack_from("<f", data, 189)[0]
     ay = struct.unpack_from("<f", data, 193)[0]
     n = struct.unpack_from("<H", data, 203)[0]
-
     cursor = 213
-    strokes.append(_decode_freedraw(data, cursor, n, ax, ay))
+
+    if n > 0 and not (math.isnan(ax) or math.isnan(ay)):
+        data_end = cursor + n * 5
+        if data_end <= recog_start:
+            s0 = _decode_freedraw(data, cursor, n, ax, ay)
+            # Reject if any point is implausibly far off-page (corrupted metadata).
+            if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
+                strokes.append(s0)
     cursor += n * 5
 
-    # Additional strokes: compact 30-byte per-stroke header.
-    for _ in range(stroke_count - 1):
-        ax2 = struct.unpack_from("<f", data, cursor + 6)[0]
-        ay2 = struct.unpack_from("<f", data, cursor + 10)[0]
-        n2 = struct.unpack_from("<H", data, cursor + 20)[0]
-        cursor += 30
-        strokes.append(_decode_freedraw(data, cursor, n2, ax2, ay2))
-        cursor += n2 * 5
+    # Remaining strokes: scan forward for compact 30-byte headers identified
+    # by the 0x490c magic at header offset +16. This handles chain breaks,
+    # separator bytes, and non-standard header variants by skipping past them.
+    pos = cursor
+    while pos + 30 <= recog_start:
+        magic_idx = data.find(_HDR_MAGIC, pos + 16)
+        if magic_idx < 0:
+            break
+        hdr = magic_idx - 16
+        if hdr < pos:
+            pos = magic_idx + 1
+            continue
+        ax2 = struct.unpack_from("<f", data, hdr + 6)[0]
+        ay2 = struct.unpack_from("<f", data, hdr + 10)[0]
+        n2 = struct.unpack_from("<H", data, hdr + 20)[0]
+        data_end = hdr + 30 + n2 * 5
+        if (
+            not (math.isnan(ax2) or math.isnan(ay2))
+            and -5 <= ax2 <= 165
+            and -5 <= ay2 <= 215
+            and (abs(ax2) > 0.5 or abs(ay2) > 0.5)
+            and 1 <= n2 <= 10000
+            and data_end <= recog_start
+        ):
+            candidate = _decode_freedraw(data, hdr + 30, n2, ax2, ay2)
+            if candidate.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate.points):
+                strokes.append(candidate)
+                pos = data_end
+            else:
+                pos = magic_idx + 1
+        else:
+            pos = magic_idx + 1
 
     return strokes
 
@@ -72,6 +119,11 @@ def _decode_freedraw(data: bytes, offset: int, n: int, ax: float, ay: float) -> 
     for i in range(n):
         dx = struct.unpack_from("<h", data, x_base + i * 2)[0]
         dy = struct.unpack_from("<h", data, y_base + i * 2)[0]
+        # Sample 0 may have a large delta when the anchor is a default (0,0) rather
+        # than the real pen-down position; allow it.  For all later samples a large
+        # delta signals an appended metadata footer and we stop here.
+        if i > 0 and (abs(dx) > _MAX_DELTA or abs(dy) > _MAX_DELTA):
+            break
         force = data[f_base + i]
         cx += dx * _DELTA_SCALE
         cy += dy * _DELTA_SCALE
