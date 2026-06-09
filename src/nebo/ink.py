@@ -130,38 +130,58 @@ def decode_ink(data: bytes) -> list[Stroke]:
                     strokes.append(s0)
         cursor += n * 5
 
-    # Remaining strokes: scan forward for compact 30-byte headers identified
-    # by the 0x490c magic at header offset +16. This handles chain breaks,
-    # separator bytes, and non-standard header variants by skipping past them.
+    # Remaining strokes: scan forward for compact headers.  Two header types share
+    # the same 0x490c magic marker:
+    #
+    # Type-B (30-byte, delta-encoded): magic at header+16; ax/ay anchor at +6/+10;
+    #   n (u16) at +20; data = n×5 bytes block-layout deltas from anchor.
+    #
+    # Type-F (20-byte, absolute float32): magic immediately followed by 0x0000,
+    #   n (u32) at magic+4, data = n×8 bytes of absolute float32 XY pairs at magic+8.
+    #   No anchor; typically appears after chain-break separators or immediately after
+    #   a type-B data region (with as few as 6 bytes of prefix before the magic).
+    #
+    # Search from pos (not pos+16) so type-F headers that appear within 16 bytes of
+    # the previous stroke end are not missed.
     pos = cursor
-    while pos + 30 <= recog_start:
-        magic_idx = data.find(_HDR_MAGIC, pos + 16)
-        if magic_idx < 0:
+    while pos < recog_start:
+        magic_idx = data.find(_HDR_MAGIC, pos)
+        if magic_idx < 0 or magic_idx >= recog_start:
             break
+
+        # Try type-B first: header starts at magic_idx - 16.
         hdr = magic_idx - 16
-        if hdr < pos:
-            pos = magic_idx + 1
-            continue
-        ax2 = struct.unpack_from("<f", data, hdr + 6)[0]
-        ay2 = struct.unpack_from("<f", data, hdr + 10)[0]
-        n2 = struct.unpack_from("<H", data, hdr + 20)[0]
-        data_end = hdr + 30 + n2 * 5
-        if (
-            not (math.isnan(ax2) or math.isnan(ay2))
-            and -5 <= ax2 <= 165
-            and -5 <= ay2 <= 215
-            and (abs(ax2) > 0.5 or abs(ay2) > 0.5)
-            and 1 <= n2 <= 10000
-            and data_end <= recog_start
-        ):
-            candidate = _decode_freedraw(data, hdr + 30, n2, ax2, ay2)
-            if candidate.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate.points):
-                strokes.append(candidate)
-                pos = data_end
-            else:
-                pos = magic_idx + 1
-        else:
-            pos = magic_idx + 1
+        if hdr >= pos:
+            ax2 = struct.unpack_from("<f", data, hdr + 6)[0]
+            ay2 = struct.unpack_from("<f", data, hdr + 10)[0]
+            n2 = struct.unpack_from("<H", data, hdr + 20)[0]
+            data_end = hdr + 30 + n2 * 5
+            if (
+                not (math.isnan(ax2) or math.isnan(ay2))
+                and -5 <= ax2 <= 165
+                and -5 <= ay2 <= 215
+                and (abs(ax2) > 0.5 or abs(ay2) > 0.5)
+                and 1 <= n2 <= 10000
+                and data_end <= recog_start
+            ):
+                candidate = _decode_freedraw(data, hdr + 30, n2, ax2, ay2)
+                if candidate.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate.points):
+                    strokes.append(candidate)
+                    pos = data_end
+                    continue
+
+        # Try type-F: absolute float32 XY pairs; n as u32 at magic+4; data at magic+8.
+        if magic_idx + 8 < recog_start and data[magic_idx + 2] == 0 and data[magic_idx + 3] == 0:
+            n_f = struct.unpack_from("<I", data, magic_idx + 4)[0]
+            data_end_f = magic_idx + 8 + n_f * 8
+            if 1 <= n_f <= 10000 and data_end_f <= recog_start:
+                candidate_f = _decode_abs_float32(data, magic_idx + 8, n_f)
+                if candidate_f.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate_f.points):
+                    strokes.append(candidate_f)
+                    pos = data_end_f
+                    continue
+
+        pos = magic_idx + 1
 
     if recog_start < len(data):
         _apply_recog_labels(strokes, data, recog_start)
@@ -176,6 +196,18 @@ def _decode_dot(data: bytes) -> Stroke:
     for i in range(count):
         x = struct.unpack_from("<f", data, 197 + i * 8)[0]
         y = struct.unpack_from("<f", data, 197 + i * 8 + 4)[0]
+        points.append(Point(x, y))
+    return Stroke(points)
+
+
+def _decode_abs_float32(data: bytes, offset: int, n: int) -> Stroke:
+    """Decode one type-F stroke stored as n absolute float32 XY pairs (no force channel)."""
+    points: list[Point] = []
+    for i in range(n):
+        x = struct.unpack_from("<f", data, offset + i * 8)[0]
+        y = struct.unpack_from("<f", data, offset + i * 8 + 4)[0]
+        if math.isnan(x) or math.isnan(y):
+            break
         points.append(Point(x, y))
     return Stroke(points)
 

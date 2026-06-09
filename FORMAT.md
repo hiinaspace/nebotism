@@ -209,7 +209,9 @@ Delta values are signed int16; negative ΔX = moving left, negative ΔY = moving
 
 #### Multi-stroke pages
 
-Additional strokes each have a **30-byte compact header**:
+Two compact header types share the `0x490c` magic marker.
+
+##### Type-B header (delta-encoded, 30 bytes)
 
 ```
 Offset  Size   Type      Content
@@ -228,6 +230,30 @@ Offset  Size   Type      Content
 
 Immediately after the 30-byte header: Nₖ × 5 bytes of coordinate data
 using the same block-layout delta encoding as stroke 1.
+
+##### Type-F header (absolute float32, variable prefix)
+
+A second stroke format uses the same `0x490c` magic but stores coordinates as
+**absolute float32 XY pairs** instead of delta-encoded int16 values.  The magic
+appears at a variable offset from the preceding chain break or stroke end (as few
+as 6 bytes of prefix before the magic).  Structure relative to the magic position:
+
+```
+Offset from magic  Size   Type      Content
++0                 2      bytes     0x49 0x0c — magic marker
++2                 2      bytes     0x0000
++4                 4      u32-LE    Sample count Nₖ
++8                 Nₖ×8  float32   Nₖ × (X f32-LE, Y f32-LE) absolute pairs (mm)
+```
+
+No force or time values; no anchor.  Type-F strokes appear interleaved with
+type-B strokes throughout the file and are distinguished by trying to decode the
+bytes after the magic as absolute coordinates rather than as a type-B anchor.
+
+**Detection heuristic**: when 0x490c is found at position P, first attempt
+type-B (header at P−16).  If type-B is invalid (bad anchor, or P−16 < scan
+position), attempt type-F: check P+2=0x0000, 1 ≤ u32(P+4) ≤ 10000, all
+float32 pairs in P+8…data_end within −20…300mm.
 
 **Reliable decoding for complex pages (many strokes):**
 
