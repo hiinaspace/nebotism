@@ -1,11 +1,10 @@
 """Render a Document page to a PIL RGBA Image.
 
-Brush tips:
-  - ballpoint / fountain / brush: round circle, diameter = width_mm
-  - highlighter: tilted ellipse at 45° (NE-SW), a = 0.72×width, b = 0.36×width
-  - calligraphic: tilted ellipse at 45° (NE-SW), a = 0.70×width, b = 0.28×width
-
-Stamps are cached by (tool, width_mm, color) to avoid re-rendering per stroke.
+Rendering strategy:
+  - ballpoint / fountain: Pillow draw.line with round joins and caps — fully solid.
+  - brush: round stamp chain (pressure-modulated width planned for later).
+  - highlighter: tilted ellipse stamps at 45° (NE-SW).
+  - calligraphic: tilted ellipse stamps at 45° (NE-SW).
 """
 
 from __future__ import annotations
@@ -27,19 +26,6 @@ class _StampKey(NamedTuple):
     color: tuple[int, int, int, int]
 
 
-def _make_round_stamp(
-    diameter_px: float,
-    color: tuple[int, int, int, int],
-    oversample: int = 4,
-) -> Image.Image:
-    d = max(2, int(round(diameter_px)))
-    d_os = d * oversample
-    img = Image.new("RGBA", (d_os, d_os), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.ellipse([0, 0, d_os - 1, d_os - 1], fill=color)
-    return img.resize((d, d), Image.LANCZOS)
-
-
 def _make_ellipse_stamp(
     a_px: float,
     b_px: float,
@@ -47,10 +33,8 @@ def _make_ellipse_stamp(
     color: tuple[int, int, int, int],
     oversample: int = 4,
 ) -> Image.Image:
-    """Return an RGBA stamp: axis-aligned ellipse with semi-axes a, b, then rotated."""
     a_os = max(2, int(math.ceil(a_px * oversample)))
     b_os = max(2, int(math.ceil(b_px * oversample)))
-    # Extra padding so rotation doesn't clip corners.
     size_os = (max(a_os, b_os) + 2) * 2
     if size_os % 2:
         size_os += 1
@@ -65,11 +49,22 @@ def _make_ellipse_stamp(
     return img.resize((final, final), Image.LANCZOS)
 
 
+def _make_round_stamp(
+    diameter_px: float,
+    color: tuple[int, int, int, int],
+    oversample: int = 4,
+) -> Image.Image:
+    d = max(2, int(round(diameter_px)))
+    d_os = d * oversample
+    img = Image.new("RGBA", (d_os, d_os), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse([0, 0, d_os - 1, d_os - 1], fill=color)
+    return img.resize((d, d), Image.LANCZOS)
+
+
 def _build_stamp(key: _StampKey, px_per_mm: float) -> tuple[Image.Image, float]:
-    """Return (stamp_image, step_px) for the given style key."""
     tool, width_mm, color = key
     w_px = width_mm * px_per_mm
-
     if tool == "highlighter":
         a_px = w_px * 0.72
         b_px = w_px * 0.36
@@ -83,7 +78,6 @@ def _build_stamp(key: _StampKey, px_per_mm: float) -> tuple[Image.Image, float]:
     else:
         stamp = _make_round_stamp(w_px, color)
         step_px = max(1.0, w_px * 0.4)
-
     return stamp, step_px
 
 
@@ -94,7 +88,7 @@ def _paste_at(canvas: Image.Image, stamp: Image.Image, x: float, y: float) -> No
     canvas.paste(stamp, (px, py), mask=stamp)
 
 
-def _render_stroke(
+def _render_stamp_stroke(
     canvas: Image.Image,
     stroke: Stroke,
     stamp: Image.Image,
@@ -108,7 +102,6 @@ def _render_stroke(
         _paste_at(canvas, stamp, xm * px_per_mm, ym * px_per_mm)
 
     stamp_mm(stroke.points[0].x, stroke.points[0].y)
-
     for i in range(1, len(stroke.points)):
         p0, p1 = stroke.points[i - 1], stroke.points[i]
         dx = (p1.x - p0.x) * px_per_mm
@@ -118,6 +111,38 @@ def _render_stroke(
         for j in range(1, n + 1):
             t = j / n
             stamp_mm(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y))
+
+
+def _render_line_stroke(
+    draw: ImageDraw.ImageDraw,
+    stroke: Stroke,
+    color: tuple[int, int, int, int],
+    width_px: float,
+    px_per_mm: float,
+) -> None:
+    """Render a stroke as a filled line with round joins and caps.
+
+    Uses Pillow's draw.line(joint='curve') which fills corners fully,
+    plus explicit circles at start/end for round caps. This gives ~100%
+    coverage along the stroke path, matching the GT rendering more closely
+    than a stamp chain.
+    """
+    if not stroke.points:
+        return
+    coords = [(p.x * px_per_mm, p.y * px_per_mm) for p in stroke.points]
+    w = max(1, int(round(width_px)))
+    r = width_px / 2.0
+    if len(coords) == 1:
+        x, y = coords[0]
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+        return
+    draw.line(coords, fill=color, width=w, joint="curve")
+    # Explicit round caps at both ends (draw.line doesn't add them).
+    for x, y in (coords[0], coords[-1]):
+        draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+
+
+_LINE_TOOLS = frozenset({"ballpoint", "fountain"})
 
 
 def page_to_png(
@@ -133,16 +158,23 @@ def page_to_png(
     w = int(round(geometry.width_mm * px_per_mm))
     h = int(round(geometry.height_mm * px_per_mm))
     canvas = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
 
-    cache: dict[_StampKey, tuple[Image.Image, float]] = {}
+    stamp_cache: dict[_StampKey, tuple[Image.Image, float]] = {}
 
     for stroke in page.strokes:
         if not stroke.points:
             continue
-        key = _StampKey(stroke.tool, stroke.width_mm, stroke.color)
-        if key not in cache:
-            cache[key] = _build_stamp(key, px_per_mm)
-        stamp, step_px = cache[key]
-        _render_stroke(canvas, stroke, stamp, step_px, px_per_mm)
+        color = stroke.color
+        w_px = stroke.width_mm * px_per_mm
+
+        if stroke.tool in _LINE_TOOLS:
+            _render_line_stroke(draw, stroke, color, w_px, px_per_mm)
+        else:
+            key = _StampKey(stroke.tool, stroke.width_mm, color)
+            if key not in stamp_cache:
+                stamp_cache[key] = _build_stamp(key, px_per_mm)
+            stamp, step_px = stamp_cache[key]
+            _render_stamp_stroke(canvas, stroke, stamp, step_px, px_per_mm)
 
     return canvas.convert("RGB")

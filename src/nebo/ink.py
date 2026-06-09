@@ -9,7 +9,7 @@ import struct
 from nebo.model import Point, Stroke
 
 # mm per int16 delta unit for freedraw strokes
-_DELTA_SCALE: float = 0.001
+_DELTA_SCALE: float = 0.002
 
 # Magic bytes at offset +16 of every valid compact stroke header.
 _HDR_MAGIC = b"\x49\x0c"
