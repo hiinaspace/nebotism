@@ -172,6 +172,10 @@ holds a dot/text stroke (not a freedraw stroke). In that case:
 - u32 at 193: count of float32 XY pairs
 - Bytes 197+: count × (float32 X, float32 Y) in mm — absolute coordinates
 
+**Mixed pages**: some complex pages begin with a dot stroke followed immediately by
+compact-header freedraw strokes. After decoding the dot stroke, continue scanning
+for compact headers starting at byte `197 + count × 8` rather than returning early.
+
 ### Stroke coordinate data (bytes 213+)
 
 #### Freedraw strokes (block-layout delta encoding) ✓
@@ -262,19 +266,41 @@ Follows all stroke data. Structure (observed, partially confirmed):
 2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
 3. Binary label entries: each = `u32-LE type, u32-LE flags, u32-LE name_len, <name>, …`
 
-   **Per-stroke style labels ✓**: One label entry per stroke, in stroke order, of the
-   form `<tool>-<width_idx>-<color_idx>`.  These encode the pen style used for each stroke.
+   **Per-stroke style labels ✓**: One label entry per stroke (simple pages) or one label
+   per recognition group (complex/presentation pages), in stroke order, of the form
+   `<tool>-<width_idx>-<color_idx>`.  These encode the pen style used for each stroke.
 
    Observed tool types:
    | Tool | Description |
    |------|-------------|
    | `ballpoint` | Standard ballpoint pen |
-   | `brush` | Brush pen (FeltPen-style) |
-   | `highlighter` | Highlighter (semi-transparent) |
+   | `brush` | Brush / FeltPen style |
+   | `highlighter` | Wide semi-transparent marker |
+   | `calligraphic` | Calligraphic nib |
+   | `fountain` | Fountain pen |
 
-   Width index 0–4 maps to Extra Fine → Extra Bold.  Index 1 ≈ 0.35 mm (confirmed by
-   `PenStyleUtils.cpp` comment in `style.css`).  Color index 0–4 maps to a fixed
-   per-tool palette (0 = black for ink tools; varies for highlighter).
+   Width index 0–4 maps to Extra Fine → Extra Bold (measured at 100-DPI device exports):
+
+   | Tool | idx=0 | idx=1 | idx=2 | idx=3 | idx=4 |
+   |------|-------|-------|-------|-------|-------|
+   | ballpoint | 0.3 mm | 0.5 mm | 0.7 mm | 0.85 mm | 1.3 mm |
+   | highlighter | 1.8 mm | 2.8 mm | 4.5 mm | 5.2 mm | 6.5 mm |
+
+   Color index 0–4 is a grayscale palette on the Kobo Sage (e-ink device):
+   | Index | RGB | Name |
+   |-------|-----|------|
+   | 0 | (0, 0, 0) | Black |
+   | 1 | (82, 82, 82) | Dark gray |
+   | 2 | (134, 134, 134) | Medium gray |
+   | 3 | (178, 178, 178) | Light gray |
+   | 4 | (218, 218, 218) | Very light gray |
+
+   All pen types (including highlighter) share this palette ✓.  Transparency is not
+   encoded in the label; highlighter strokes are opaque on the e-ink device.
+
+   **Complex pages**: presentation-style `.nebo` files typically emit far fewer labels
+   than strokes.  Labels mark only style-change points; unlabeled strokes inherit the
+   first (dominant) label's style.
 
    Other labels in the section (uppercase, no digit suffix) are document-level:
    `LAYOUT_STROKES`, `INPUT`, `NON_TEXT_STROKES`, `DIAGRAM`.

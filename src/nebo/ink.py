@@ -64,18 +64,30 @@ def _style_from_label(tool: str, width_idx: int, color_idx: int) -> tuple[float,
 
 
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
-    """Parse per-stroke style labels from the recognition section and apply to strokes."""
+    """Parse per-stroke style labels from the recognition section and apply to strokes.
+
+    Simple pages have one label per stroke. Complex/presentation pages have far fewer
+    labels than strokes (the iink engine labels recognition groups, not individual strokes).
+    For unlabeled tail strokes, propagate the last seen label forward so complex pages
+    render with the correct pen tool rather than the default ballpoint fallback.
+    """
     section = data[recog_start:]
     stroke_styles: list[tuple[str, int, int]] = []
     for m in _LABEL_RE.finditer(section):
         tool = m.group(1).decode("ascii")
         stroke_styles.append((tool, int(m.group(2)), int(m.group(3))))
 
+    if not stroke_styles:
+        return
+
+    # Complex/presentation pages label only a few style-change points; the first label
+    # is always the dominant style.  Unlabeled tail strokes inherit it rather than
+    # defaulting to ballpoint.
+    first_style = stroke_styles[0]
     for i, stroke in enumerate(strokes):
-        if i < len(stroke_styles):
-            tool, w_idx, c_idx = stroke_styles[i]
-            stroke.tool = tool
-            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
+        tool, w_idx, c_idx = stroke_styles[i] if i < len(stroke_styles) else first_style
+        stroke.tool = tool
+        stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
 
 
 def decode_ink(data: bytes) -> list[Stroke]:
@@ -90,8 +102,6 @@ def decode_ink(data: bytes) -> list[Stroke]:
     # with a small u32 count at bytes 193-196. Freedraw strokes store float32
     # mm anchors there (values > 100 as u32).
     count_or_anchor_y = struct.unpack_from("<I", data, 193)[0]
-    if count_or_anchor_y < 100:
-        return [_decode_dot(data)]
 
     # Find recognition section to bound the stroke data region.
     recog_start = data.find(_RECOG_MARKER, 213)
@@ -100,20 +110,25 @@ def decode_ink(data: bytes) -> list[Stroke]:
 
     strokes: list[Stroke] = []
 
-    # First stroke: anchor and sample count are in the per-page metadata block.
-    ax = struct.unpack_from("<f", data, 189)[0]
-    ay = struct.unpack_from("<f", data, 193)[0]
-    n = struct.unpack_from("<H", data, 203)[0]
-    cursor = 213
-
-    if n > 0 and not (math.isnan(ax) or math.isnan(ay)):
-        data_end = cursor + n * 5
-        if data_end <= recog_start:
-            s0 = _decode_freedraw(data, cursor, n, ax, ay)
-            # Reject if any point is implausibly far off-page (corrupted metadata).
-            if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
-                strokes.append(s0)
-    cursor += n * 5
+    if count_or_anchor_y < 100:
+        strokes.append(_decode_dot(data))
+        # Some pages mix a dot stroke with trailing freedraw compact headers.
+        # Continue scanning after the dot data rather than returning early.
+        cursor = 197 + count_or_anchor_y * 8
+    else:
+        # First stroke: anchor and sample count are in the per-page metadata block.
+        ax = struct.unpack_from("<f", data, 189)[0]
+        ay = struct.unpack_from("<f", data, 193)[0]
+        n = struct.unpack_from("<H", data, 203)[0]
+        cursor = 213
+        if n > 0 and not (math.isnan(ax) or math.isnan(ay)):
+            data_end = cursor + n * 5
+            if data_end <= recog_start:
+                s0 = _decode_freedraw(data, cursor, n, ax, ay)
+                # Reject if any point is implausibly far off-page (corrupted metadata).
+                if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
+                    strokes.append(s0)
+        cursor += n * 5
 
     # Remaining strokes: scan forward for compact 30-byte headers identified
     # by the 0x490c magic at header offset +16. This handles chain breaks,
