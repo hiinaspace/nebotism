@@ -141,6 +141,17 @@ class TestEarlyHeaderLayout:
     def test_words_decodes(self):
         assert len(decode_ink(read_bink("words alternating.nebo", "icbymfxe"))) == 16
 
+    def test_aliased_metadata_n_not_trusted(self):
+        """eybivygd has an early header whose magic aliases the metadata N field
+        as a *plausible* 3145, which used to skip 15 KB of real strokes (decoded
+        132 of 204).  The style-range union pins the true count at 204."""
+        assert len(decode_ink(read_bink("effectiveslop.nebo", "eybivygd"))) == 204
+
+    def test_zero_anchor_phantom_stroke_rejected(self):
+        """wydyrpmc's metadata reads ax=ay=0, n=1 — a phantom 1-point stroke at
+        the page origin that used to break the style partition (181 vs 180)."""
+        assert len(decode_ink(read_bink("effectiveslop.nebo", "wydyrpmc"))) == 180
+
 
 class TestStyleRangePartition:
     """3x3 grid drawn left-to-right top-to-bottom: rows are black brush, light-gray

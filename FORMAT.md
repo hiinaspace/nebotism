@@ -194,10 +194,18 @@ for compact headers starting at byte `197 + count × 8` rather than returning ea
 **Early-header layout**: some captures skip the metadata-block first stroke
 entirely and place the first stroke's compact `0x490c` header *inside* the
 45-byte metadata block — observed header starts at bytes 187 and 203 (magic at
-203/219), leaving NaN or garbage in the anchor/N fields above.  Detection: the
-metadata first stroke is absent/invalid (NaN anchor, or `213 + N₁×5` overruns
-the recognition boundary); in that case begin the compact-header magic scan at
-byte 177 instead of 213.
+203/219), leaving NaN or garbage in the anchor/N fields above.  Detection, in
+order:
+1. If the magic sits exactly at byte 203 (header at 187) **and** the header's
+   own fields validate (anchor at 193/197 in page bounds and not ~zero, N at
+   207 plausible, data fits), it is an early header — the metadata fields are
+   aliased garbage.  This matters because the aliasing can look plausible: the
+   metadata N at 203 reads the magic itself as 0x0c49 = 3145, which passes
+   range checks and would skip ~15 KB of real strokes.
+2. Otherwise trust the metadata first stroke only if N > 0, the anchor is not
+   NaN and not ~(0,0) (real strokes never start at the exact page origin), and
+   `213 + N₁×5` stays inside the stroke region.
+3. Otherwise begin the compact-header magic scan at byte 177 instead of 213.
 
 ### Stroke coordinate data (bytes 213+)
 

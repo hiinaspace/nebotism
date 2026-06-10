@@ -353,18 +353,30 @@ def decode_ink(data: bytes) -> list[Stroke]:
         ay = struct.unpack_from("<f", data, 193)[0]
         n = struct.unpack_from("<H", data, 203)[0]
         cursor = 213
-        if n > 0 and not (math.isnan(ax) or math.isnan(ay)) and cursor + n * 5 <= recog_start:
+        if _early_header_at_187(data, recog_start):
+            # Compact header overlapping the metadata block (magic at byte 203):
+            # the anchor/N fields above are aliased garbage — e.g. N reads the
+            # magic itself as 0x0c49 = 3145, which passes plausibility checks and
+            # would skip 15 KB of real strokes.  Let the magic scan decode it.
+            cursor = 177
+        elif (
+            n > 0
+            and not (math.isnan(ax) or math.isnan(ay))
+            and (abs(ax) > 0.5 or abs(ay) > 0.5)
+            and cursor + n * 5 <= recog_start
+        ):
             s0 = _decode_freedraw(data, cursor, n, ax, ay)
             # Reject if any point is implausibly far off-page (corrupted metadata).
             if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
                 strokes.append(s0)
             cursor += n * 5
         else:
-            # Metadata-layout first stroke is absent/garbage (NaN anchor or an n that
-            # overruns the stroke region).  Some captures instead place a compact
-            # 0x490c header *inside* the metadata block (header start as early as
-            # byte 187), so begin the magic scan just after the stroke-count field
-            # rather than at 213.
+            # Metadata-layout first stroke is absent/garbage (NaN anchor, an n that
+            # overruns the stroke region, or a ~zero anchor — real strokes never
+            # start at the exact page origin).  Some captures instead place a
+            # compact 0x490c header *inside* the metadata block (header start as
+            # early as byte 187), so begin the magic scan just after the
+            # stroke-count field rather than at 213.
             cursor = 177
 
     # Remaining strokes: scan forward for compact headers.  Two header types share
@@ -428,6 +440,29 @@ def decode_ink(data: bytes) -> list[Stroke]:
         _apply_recog_labels(strokes, data, recog_start)
 
     return strokes
+
+
+def _early_header_at_187(data: bytes, recog_start: int) -> bool:
+    """Detect the early-header layout: a compact type-B header at byte 187.
+
+    Such headers put the 0x490c magic exactly at byte 203 (= 187 + 16), aliasing
+    the metadata block's anchor/N fields.  Validate the header's own fields before
+    trusting it so a metadata-layout page whose N field happens to read 0x0c49 is
+    not misclassified.
+    """
+    if data[203:205] != _HDR_MAGIC:
+        return False
+    ax = struct.unpack_from("<f", data, 193)[0]
+    ay = struct.unpack_from("<f", data, 197)[0]
+    n = struct.unpack_from("<H", data, 207)[0]
+    return (
+        not (math.isnan(ax) or math.isnan(ay))
+        and -5 <= ax <= 165
+        and -5 <= ay <= 215
+        and (abs(ax) > 0.5 or abs(ay) > 0.5)
+        and 1 <= n <= 10000
+        and 187 + 30 + n * 5 <= recog_start
+    )
 
 
 def _decode_dot(data: bytes) -> Stroke:
