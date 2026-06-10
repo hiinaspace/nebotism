@@ -27,6 +27,9 @@ _MAX_DELTA: int = 10_000
 # Format: <tool>-<width_idx>-<color_idx>, e.g. "ballpoint-1-0", "highlighter-4-2".
 _LABEL_RE = re.compile(rb"([a-z]+(?:-[a-z]+)*)-(\d+)-(\d+)")
 
+# Anchored form used to recognise a *style* label as a whole entry name.
+_STYLE_NAME_RE = re.compile(rb"^[a-z]+(?:-[a-z]+)*-\d+-\d+$")
+
 # Pen widths in mm (indices 0–4, Extra Fine → Extra Bold).
 # Measured from device GT exports at 100 DPI (scale 20.34 px/mm).
 _BALLPOINT_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
@@ -77,6 +80,81 @@ def _dominant_style(styles: list[tuple[str, int, int]]) -> tuple[str, int, int]:
     return min(styles, key=lambda s: (s[2], s[0] == "highlighter", s[1]))
 
 
+def _ascii_name_at(section: bytes, start: int, window: int = 28) -> str:
+    """Return the length-prefixed ASCII entry name near `start`, or '' if none."""
+    end = min(start + window, len(section) - 4)
+    for j in range(start, end):
+        ln = struct.unpack_from("<I", section, j)[0]
+        if 3 <= ln <= 20 and j + 4 + ln <= len(section):
+            cand = section[j + 4 : j + 4 + ln]
+            if all(32 <= c < 127 for c in cand):
+                return cand.decode("ascii")
+    return ""
+
+
+def _parse_style_partition(
+    strokes: list[Stroke], data: bytes, recog_start: int
+) -> dict[int, tuple[str, int, int]] | None:
+    """Recover the exact per-stroke style map from the recognition section.
+
+    Each ``active-pen-input`` style marker lists the strokes drawn in that style as
+    ``05 ff`` records whose preceding 12 bytes are ``(A, 3, B)`` — A is the group's
+    stroke count, B is the stroke index, and the trailing ``u16`` id equals the
+    stroke's ``point_count - 1``.  The group ends at the record carrying the
+    ``<tool>-<w>-<c>`` style name (verified on a black/gray/black capture: the black
+    style's marker references non-contiguous strokes {0, 2}, gray references {1}).
+
+    This clean form only survives on pages with little/no handwriting recognition;
+    once strokes are recognised as text the section becomes a word/char tree that
+    reuses the same id space.  We therefore accept the parse only when it yields an
+    exact permutation of every stroke (cross-checked against point counts), and
+    return ``None`` otherwise so the caller can fall back.
+    """
+    n = len(strokes)
+    point_counts = [len(s.points) for s in strokes]
+    section = data[recog_start:]
+    marker_offsets = [m.start() for m in re.finditer(re.escape(_RECOG_MARKER), section)]
+    if not marker_offsets:
+        return None
+    bounds = marker_offsets + [len(section)]
+
+    assigned: dict[int, tuple[str, int, int]] = {}
+    for k, start in enumerate(marker_offsets):
+        seg = section[start + len(_RECOG_MARKER) : bounds[k + 1]]
+        records: list[tuple[int, int, str]] = []  # (ref_id, B, name)
+        o = 0
+        while o < len(seg) - 4:
+            if seg[o : o + 2] == b"\x05\xff" and o >= 12:
+                ref_id = struct.unpack_from("<H", seg, o + 2)[0]
+                _a, _t, b = struct.unpack_from("<III", seg, o - 12)
+                records.append((ref_id, b, _ascii_name_at(seg, o)))
+                o += 4
+            else:
+                o += 1
+
+        label_pos = next(
+            (i for i, r in enumerate(records) if _STYLE_NAME_RE.match(r[2].encode())),
+            None,
+        )
+        if label_pos is None:
+            return None
+        m = _LABEL_RE.match(records[label_pos][2].encode())
+        if m is None:
+            return None
+        style = (m.group(1).decode("ascii"), int(m.group(2)), int(m.group(3)))
+
+        for ref_id, b, _name in records[: label_pos + 1]:
+            if not (0 <= b < n) or point_counts[b] - 1 != ref_id:
+                return None
+            if assigned.get(b, style) != style:
+                return None
+            assigned[b] = style
+
+    if set(assigned) != set(range(n)):
+        return None
+    return assigned
+
+
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
     """Parse per-stroke style labels from the recognition section and apply to strokes.
 
@@ -102,6 +180,15 @@ def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) ->
     if len(stroke_styles) == len(strokes):
         # One pen session per stroke: 1:1 positional mapping is exact.
         for stroke, (tool, w_idx, c_idx) in zip(strokes, stroke_styles, strict=True):
+            stroke.tool = tool
+            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
+        return
+
+    # Exact per-stroke partition recovered from the style markers (non-text pages).
+    partition = _parse_style_partition(strokes, data, recog_start)
+    if partition is not None:
+        for i, stroke in enumerate(strokes):
+            tool, w_idx, c_idx = partition[i]
             stroke.tool = tool
             stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
         return

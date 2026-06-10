@@ -43,8 +43,6 @@ _RECOG_MARKER = b"\x00\x00\x00\x10\x00\x00\x00active-pen-input"
 _META_ANCHOR_X = 189 - 168
 _META_ANCHOR_Y = 193 - 168
 _META_N = 203 - 168
-_META_DX0 = 209 - 168
-_META_DY0 = 211 - 168
 
 
 class InkTemplate:
@@ -84,30 +82,26 @@ class InkTemplate:
         return dx, dy, force
 
     # --- variant builders --------------------------------------------------
-    def with_deltas(self, dx: list[int], dy: list[int], force: list[int]) -> bytes:
-        """V3a: same N / anchor / recog; only the delta block changes."""
+    def with_deltas(
+        self,
+        dx: list[int],
+        dy: list[int],
+        force: list[int],
+        anchor: tuple[float, float] | None = None,
+    ) -> bytes:
+        """Replace only the delta block; keep metadata 176-212 verbatim.
+
+        NOTE: bytes 209/211 (DX0/DY0) are NOT the first-sample deltas — in the real
+        template DY0=85 while data dy[0]=42 — so they must be preserved untouched.
+        The float32 pen-down anchor at 189/193 IS real and may be repointed when the
+        stroke is relocated.
+        """
         assert len(dx) == len(dy) == len(force) == self.n1
         meta = bytearray(self.meta)
-        struct.pack_into("<h", meta, _META_DX0, dx[0])
-        struct.pack_into("<h", meta, _META_DY0, dy[0])
+        if anchor is not None:
+            struct.pack_into("<f", meta, _META_ANCHOR_X, anchor[0])
+            struct.pack_into("<f", meta, _META_ANCHOR_Y, anchor[1])
         return self.header + bytes(meta) + self._pack_block(dx, dy, force) + self.recog
-
-    def with_stroke_count(self, n: int, dx: list[int], dy: list[int], force: list[int]) -> bytes:
-        """V3b: change N; patch the N field and regenerate the block. Recog verbatim."""
-        assert len(dx) == len(dy) == len(force) == n
-        meta = bytearray(self.meta)
-        struct.pack_into("<H", meta, _META_N, n)
-        struct.pack_into("<h", meta, _META_DX0, dx[0])
-        struct.pack_into("<h", meta, _META_DY0, dy[0])
-        return self.header + bytes(meta) + self._pack_block(dx, dy, force) + self.recog
-
-    def with_label(self, new_label: bytes, ink: bytes) -> bytes:
-        """V3c: swap the recognition label text (same length) in an existing ink blob."""
-        old = b"ballpoint-1-0"
-        assert len(new_label) == len(old), "label swap must preserve length for V3c"
-        idx = ink.find(old)
-        assert idx > 0, "template label not found"
-        return ink[:idx] + new_label + ink[idx + len(old) :]
 
 
 def _random_pid(seed: int) -> str:
@@ -143,46 +137,71 @@ def main() -> None:
 
     tmpl = InkTemplate(entries[f"pages/{_SRC_CONTENT_PID}/ink.bink"])
     print(f"template: N={tmpl.n1} anchor={tmpl.anchor} recog={len(tmpl.recog)}B")
+
+    dx, dy, force = tmpl._split_block()
+
+    # Self-check: feeding the original deltas back must reproduce the template
+    # ink byte-for-byte (proves the writer corrupts nothing).
+    assert tmpl.with_deltas(dx, dy, force) == tmpl.raw, "reassembly is not byte-identical!"
+    print("reassembly self-check: byte-identical ✓")
     print()
 
     print("Generating bisection ladder in samples/variants/")
     print()
 
     # V1: byte-identical re-zip (DEFLATE)
-    print("V1: re-zip of source (validates container writing)")
+    print("V1: re-zip of source (container writing)")
     write_zip(OUT / "v1_rezip.nebo", entries)
 
     # V2: new page IDs
-    print("V2: new page IDs (validates ID substitution)")
+    print("V2: new page IDs (ID substitution)")
     new_c, new_b = _random_pid(1), _random_pid(2)
     entries_v2 = _rename_pids(entries, _SRC_CONTENT_PID, _SRC_BLANK_PID, new_c, new_b)
     write_zip(OUT / "v2_new_ids.nebo", entries_v2)
     ink_path = f"pages/{new_c}/ink.bink"
 
-    # V3a: real ink, only delta block changed -> draw a vertical line (swap axes).
-    print("V3a: real ink, delta block rewritten (geometry writer)")
-    dx, dy, force = tmpl._split_block()
-    ink_v3a = tmpl.with_deltas(dy, dx, force)  # swap dx<->dy => vertical line
-    write_zip(OUT / "v3a_delta_only.nebo", {**entries_v2, ink_path: ink_v3a})
+    n = tmpl.n1
+    scale = 0.002
 
-    # V3b: change stroke sample count N (shorter stroke, same horizontal shape).
-    print("V3b: stroke count N changed (N-field / recog consistency)")
-    n2 = tmpl.n1 // 2
-    dx2 = dx[:n2]
-    dy2 = dy[:n2]
-    f2 = force[:n2]
-    ink_v3b = tmpl.with_stroke_count(n2, dx2, dy2, f2)
-    write_zip(OUT / "v3b_short_n.nebo", {**entries_v2, ink_path: ink_v3b})
+    # V3a: delta block rewritten -> vertical line (axis swap). Same anchor/N/recog,
+    # metadata now PRESERVED (fixes the earlier byte-211 corruption). Out-of-bbox.
+    print("V3a: vertical line (geometry rewrite, out of original bbox)")
+    ink_v3a = tmpl.with_deltas(dy, dx, force)
+    write_zip(OUT / "v3a_vertical.nebo", {**entries_v2, ink_path: ink_v3a})
 
-    # V3c: V3a + recognition label text swapped (same length).
-    print("V3c: recognition label text swapped (label validation)")
-    ink_v3c = tmpl.with_label(b"ballpoint-3-2", ink_v3a)
-    write_zip(OUT / "v3c_label_swap.nebo", {**entries_v2, ink_path: ink_v3c})
+    # V3e: original geometry with ONE delta nudged by +1 unit (2 µm). Visually the
+    # same line, same bbox. Renders => no content hash on ink.bink; blank => hash.
+    print("V3e: +1-unit perturbation (content-hash probe)")
+    dxe = list(dx)
+    dxe[n // 2] += 1
+    ink_v3e = tmpl.with_deltas(dxe, dy, force)
+    write_zip(OUT / "v3e_perturb1.nebo", {**entries_v2, ink_path: ink_v3e})
+
+    # V3f: the SAME stroke re-encoded backwards (identical pixels, different anchor +
+    # deltas). Renders => device re-derives from points; blank => encoding/anchor is
+    # validated against recog. Reversed-decode: d'[0]=0, d'[i]=-d[n-i], anchor'=last pt.
+    print("V3f: same stroke re-encoded reversed (in-bbox, new anchor/deltas)")
+    rev_dx = [0] + [-dx[n - i] for i in range(1, n)]
+    rev_dy = [0] + [-dy[n - i] for i in range(1, n)]
+    rev_f = list(reversed(force))
+    anchor2 = (tmpl.anchor[0] + sum(dx) * scale, tmpl.anchor[1] + sum(dy) * scale)
+    ink_v3f = tmpl.with_deltas(rev_dx, rev_dy, rev_f, anchor=anchor2)
+    write_zip(OUT / "v3f_reversed.nebo", {**entries_v2, ink_path: ink_v3f})
+
+    # Verify V3f decodes to the reverse of the original points.
+    from nebo.ink import decode_ink
+
+    orig_pts = decode_ink(tmpl.raw)[0].points
+    rev_pts = decode_ink(ink_v3f)[0].points
+    dxmm = max(abs(orig_pts[0].x - rev_pts[-1].x), abs(orig_pts[-1].x - rev_pts[0].x))
+    print(f"  V3f endpoint match vs reversed original: {dxmm:.3f} mm off")
 
     print()
     print("Copy to device: cp samples/variants/*.nebo '/run/media/s/KOBOeReader/My Notebooks/'")
-    print("Pass = appears in library and opens. First failing rung names the enforced field.")
-    print("Expected on success: V3a renders a VERTICAL line; V3b a SHORTER line.")
+    print("Pass = lists, opens, and RENDERS ink. Decision tree:")
+    print("  V3a renders (vertical) -> geometry fully writable; byte-211 was the bug.")
+    print("  V3a blank but V3f renders -> bbox/extent constraint (in-bbox only).")
+    print("  V3a/V3f blank but V3e renders -> small changes ok; else ink.bink is hashed.")
 
 
 if __name__ == "__main__":

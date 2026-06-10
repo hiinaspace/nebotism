@@ -93,3 +93,24 @@ class TestBlankPage:
     def test_blank_page_no_strokes(self):
         strokes = decode_ink(read_bink("one horizontal line.nebo", "mkucdyef"))
         assert strokes == []
+
+
+class TestStylePartition:
+    """Black/gray/black capture: the black style's marker references the two
+    non-contiguous strokes {0, 2}; gray references {1}. Verifies the recognition
+    section's per-stroke style partition is recovered exactly (not dominant-style)."""
+
+    def _strokes(self):
+        return decode_ink(read_bink("3 stroke aba.nebo", "gdjlzruj"))
+
+    def test_three_strokes(self):
+        assert len(self._strokes()) == 3
+
+    def test_outer_strokes_black(self):
+        strokes = self._strokes()
+        assert strokes[0].color == (0, 0, 0, 255)
+        assert strokes[2].color == (0, 0, 0, 255)
+
+    def test_middle_stroke_gray(self):
+        strokes = self._strokes()
+        assert strokes[1].color == (134, 134, 134, 255)
