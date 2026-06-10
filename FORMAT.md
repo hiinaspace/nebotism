@@ -323,11 +323,15 @@ Follows all stroke data. Structure (observed, partially confirmed):
    as the boundary marker ✓.  The `00 00 00 10` is a big-endian length (16) for
    the `active-pen-input` key — the section is a key/value envelope.
 
-   **Multiple groups ✓**: complex pages contain **several** `active-pen-input`
-   markers, one per pen-style session (a contiguous run of strokes drawn before
-   the next tool/width/color switch).  effectiveslop pages have 2–4 markers each;
-   simple pages and trolleytest have exactly 1.  The *first* marker bounds the
-   stroke-data region; the others appear later inside the recognition section.
+   **Markers = distinct pen STYLES, not draw sessions ✓**: there is exactly one
+   `active-pen-input` marker per *distinct* `(tool,width,color)` style used on the
+   page — NOT one per draw session or time gap.  Verified by capture: two strokes
+   in the same style produce **1** marker / **1** label whether drawn back-to-back,
+   with a 5-second pause, or with the notebook closed and reopened between them.
+   So a single style's marker covers *all* strokes drawn in that style.
+   effectiveslop pages have 2–4 markers (2–4 styles); simple pages and trolleytest
+   have 1.  The *first* marker bounds the stroke-data region; the rest appear later
+   inside the recognition section.
 
 2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
 3. Binary entries.  The corrected entry layout (from hexdumps of effectiveslop
@@ -357,23 +361,33 @@ Follows all stroke data. Structure (observed, partially confirmed):
      <name_len bytes>   ASCII name
    ```
 
-   `05 ff` is a typed-reference marker (`05 ff 71 00`, `05 ff 1d 00`, …).  The
-   per-page JSON blob's `DWTagId` matches one of these entry ids.
+   `05 ff` is a typed-reference marker; the trailing `u16 ref_id` points at a
+   stroke/point set.  In the simplest real file (`one horizontal line.nebo`, one
+   stroke of N=182 points) **every** entry — `LAYOUT_STROKES`, `INPUT`,
+   `NON_TEXT_STROKES`, `DIAGRAM`, and the `ballpoint-1-0` style label — references
+   `05 ff <181>`, i.e. **N-1 = the whole stroke/point set**.  This `181 = N-1`
+   value also recurs throughout the section, which is why changing the stroke
+   sample count N without rebuilding the recognition section makes the device
+   **reject the file** (see *Synthetic writing / validation*).  The per-page JSON
+   blob's `DWTagId` matches one of these entry ids.
 
-   **Per-stroke style labels ✓**: each group emits one `<tool>-<width_idx>-<color_idx>`
-   named entry giving that session's pen style.  These encode the pen style of the
-   strokes drawn in that session.
+   **Per-stroke style labels ✓**: each style marker emits one
+   `<tool>-<width_idx>-<color_idx>` named entry giving that style's pen.
 
-   **Group → stroke partition is NOT recoverably encoded (?)**: the reference
-   records reference stroke indices, but they repeat (~13× per group) and the
-   index sets of different groups overlap almost completely — they are not a clean
-   per-stroke partition and no reliable count-per-group field was found.  The
-   compact stroke headers carry an incrementing offset/id, not a group tag.  The
-   decoder therefore applies labels positionally (stroke *i* ← label *i*) and lets
-   excess strokes inherit the **last** label, which captures the dominant trailing
-   session/shade (e.g. effectiveslop page 2's majority gray-134).  Per-stroke color
-   on genuinely mixed-shade pages (verified real: one page has 38k black + 51k
-   gray-134 ink pixels) is a known limitation.
+   **Style → stroke partition is NOT recovered yet (?)**: which strokes belong to
+   each style is the open problem on mixed pages.  The style label's own `05 ff`
+   id is `N-1` for a single stroke but, on multi-stroke pages, takes values that do
+   not cleanly index or partition the strokes (e.g. `wydyrpmc` 181 strokes:
+   `brush-2-0` ids 16/24, `highlighter-4-4` id 488).  The reference records also
+   repeat and overlap across styles, and the compact stroke headers carry only an
+   incrementing offset/id, not a style tag.  Until this is cracked (via 2-colour
+   probe captures or the `page.bdom` node tree), the decoder assigns a single
+   **dominant** style to all strokes when #labels < #strokes — the darkest colour,
+   preferring a non-highlighter tool (`_dominant_style` in `src/nebo/ink.py`).
+   This avoids the failure where a near-white `highlighter-4-4` style is chosen and
+   the whole page renders invisible.  Per-stroke colour on genuinely mixed pages
+   (verified real: one page has 38k black + 51k gray-134 ink pixels) is still
+   approximate.
 
    Observed tool types:
    | Tool | Description |
@@ -403,10 +417,10 @@ Follows all stroke data. Structure (observed, partially confirmed):
    All pen types (including highlighter) share this palette ✓.  Transparency is not
    encoded in the label; highlighter strokes are opaque on the e-ink device.
 
-   **Complex pages**: presentation-style `.nebo` files typically emit far fewer labels
-   than strokes (one per pen session, not one per stroke).  The decoder assigns label
-   *i* to stroke *i* and lets remaining strokes inherit the **last** label (see the
-   group-partition caveat above).
+   **Complex pages**: a page emits one style label per *distinct* style, so when
+   one style covers many strokes there are far fewer labels than strokes.  The
+   decoder uses a 1:1 positional map only when #labels == #strokes, else the
+   dominant-style heuristic above (see the style→stroke caveat).
 
    Other labels in the section (uppercase, no digit suffix) are document-level:
    `LAYOUT_STROKES`, `INPUT`, `NON_TEXT_STROKES`, `DIAGRAM`.
@@ -423,6 +437,39 @@ Follows all stroke data. Structure (observed, partially confirmed):
    ```
 5. Additional binary data (purpose unknown; includes back-references to stroke
    counts using N-1 as a u16 value).
+
+---
+
+## Synthetic writing / device validation
+
+A device-bisection ladder (`scripts/make_variants.py`) copied to a Kobo Sage,
+with "appears in library and opens, and renders ink" as the pass signal, gives:
+
+| Rung | Change vs a real file | Result |
+|------|-----------------------|--------|
+| V1 | re-zip (DEFLATE, same entries) | ✓ lists, opens, renders |
+| V2 | + all page IDs renamed | ✓ lists, opens, renders |
+| V3a | + `ink.bink` delta block rewritten (same N, anchor, recog) | lists & opens but **renders nothing** |
+| V3b | + stroke sample count **N** changed | **rejected** (does not list) |
+| V3c | + recognition label text swapped (same length) | lists & opens but renders nothing (inherits V3a geometry) |
+
+Conclusions:
+- **The container and ID layers are writable** (V1/V2).
+- **N is structurally validated**: the recognition section is saturated with the
+  `N-1` back-reference, so changing N alone desyncs it and the file is rejected
+  (V3b).  A synthetic stroke must rebuild the recognition section consistently.
+- **Stroke geometry is coupled to recognition metadata**: rewriting the delta
+  block while keeping the original recognition section yields a file that opens
+  but draws no ink (V3a) — the device will not render strokes whose geometry
+  disagrees with the recognition section's spatial metadata (bounding-box / index).
+- `page.bdom` does **not** store stroke point geometry or N: its size is identical
+  (4448 B) for a 116-point and a 397-point two-stroke page, and N never appears in
+  it.  So geometry lives in `ink.bink`; the recognition section is the gate.
+
+Net: writing a renderable synthetic stroke requires generating a **consistent
+recognition section** (correct `N-1` references + geometry/bbox metadata), not
+just patching `ink.bink` coordinates.  This is the next RE target for write
+support, and the same section holds the unsolved style→stroke partition.
 
 ---
 
