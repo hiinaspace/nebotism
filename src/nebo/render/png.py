@@ -204,6 +204,12 @@ _LINE_TOOLS = frozenset({"ballpoint", "fountain"})
 _TAPER_LEN_MM: float = 1.0
 _TAPER_END_FRAC: float = 0.25
 
+# A stroke whose whole path is shorter than this is a tap/dot, not a stroke: the
+# device renders these as fat blobs.  Without this they'd be tapered down to a
+# faint speck (the taper shrinks both ends of a short stroke to nothing).
+_TAP_MAX_MM: float = 1.2
+_TAP_SCALE: float = 1.6
+
 
 def _render_tapered_line_stroke(
     canvas: Image.Image,
@@ -217,9 +223,6 @@ def _render_tapered_line_stroke(
     coords = [(p.x * px_per_mm, p.y * px_per_mm) for p in stroke.points]
     if not coords:
         return
-    if len(coords) == 1:
-        _paste_at(canvas, _quantized_round_stamp(width_px, color, cache), *coords[0])
-        return
 
     arc = [0.0]
     for i in range(1, len(coords)):
@@ -227,6 +230,14 @@ def _render_tapered_line_stroke(
             arc[-1] + math.hypot(coords[i][0] - coords[i - 1][0], coords[i][1] - coords[i - 1][1])
         )
     total = arc[-1]
+
+    # Tap / dot: render one fat blob at the centroid instead of a tapered speck.
+    if total < _TAP_MAX_MM * px_per_mm:
+        cx = sum(x for x, _ in coords) / len(coords)
+        cy = sum(y for _, y in coords) / len(coords)
+        _paste_at(canvas, _quantized_round_stamp(width_px * _TAP_SCALE, color, cache), cx, cy)
+        return
+
     taper_px = _TAPER_LEN_MM * px_per_mm
 
     def w_at(s: float) -> float:
@@ -266,23 +277,32 @@ def page_to_png(
     stamp_cache: dict[_StampKey, tuple[Image.Image, float]] = {}
     pressure_cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image] = {}
 
-    for stroke in page.strokes:
-        if not stroke.points:
-            continue
+    def render_stroke(target: Image.Image, stroke: Stroke) -> None:
         color = stroke.color
         w_px = stroke.width_mm * px_per_mm
-
         if stroke.tool in _LINE_TOOLS:
-            _render_tapered_line_stroke(canvas, stroke, color, w_px, px_per_mm, pressure_cache)
+            _render_tapered_line_stroke(target, stroke, color, w_px, px_per_mm, pressure_cache)
         elif stroke.tool in _PRESSURE_TOOLS:
             _render_pressure_stroke(
-                canvas, stroke, stroke.width_mm, color, px_per_mm, pressure_cache
+                target, stroke, stroke.width_mm, color, px_per_mm, pressure_cache
             )
         else:
             key = _StampKey(stroke.tool, stroke.width_mm, color)
             if key not in stamp_cache:
                 stamp_cache[key] = _build_stamp(key, px_per_mm)
             stamp, step_px = stamp_cache[key]
-            _render_stamp_stroke(canvas, stroke, stamp, step_px, px_per_mm)
+            _render_stamp_stroke(target, stroke, stamp, step_px, px_per_mm)
+
+    # Highlighter is drawn first so it sits *behind* the ink (the device's marker
+    # underlays the text).  It is opaque at its palette colour — GT measurements
+    # show the swath is a solid gray-134, not a lightened/translucent wash — with
+    # the black ink legible on top.
+    strokes = [s for s in page.strokes if s.points]
+    for stroke in strokes:
+        if stroke.tool == "highlighter":
+            render_stroke(canvas, stroke)
+    for stroke in strokes:
+        if stroke.tool != "highlighter":
+            render_stroke(canvas, stroke)
 
     return canvas.convert("RGB")

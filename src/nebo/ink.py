@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+from collections import Counter
 
 from nebo.model import Point, Stroke
 
@@ -155,6 +156,58 @@ def _parse_style_partition(
     return assigned
 
 
+def _vote_partition(
+    strokes: list[Stroke], data: bytes, recog_start: int
+) -> dict[int, tuple[str, int, int]]:
+    """Best-effort per-stroke style votes (lenient cousin of the exact parser).
+
+    Unlike :func:`_parse_style_partition` this does not require a complete
+    permutation: each style marker's ``05 ff`` records vote for the strokes they
+    reference (``id == point_count - 1``, B disambiguates count collisions) and
+    each stroke takes its most-voted style.  Used on handwriting pages — where the
+    full partition is buried in the recognition tree — to recover at least the
+    *highlighter* strokes (which would otherwise be painted as black pen).
+    """
+    point_counts = [len(s.points) for s in strokes]
+    id_to_idx: dict[int, list[int]] = {}
+    for i, c in enumerate(point_counts):
+        id_to_idx.setdefault(c - 1, []).append(i)
+
+    section = data[recog_start:]
+    marker_offsets = [m.start() for m in re.finditer(re.escape(_RECOG_MARKER), section)]
+    bounds = marker_offsets + [len(section)]
+
+    votes: dict[int, Counter[tuple[str, int, int]]] = {}
+    for k, start in enumerate(marker_offsets):
+        seg = section[start + len(_RECOG_MARKER) : bounds[k + 1]]
+        records: list[tuple[int, int, str]] = []
+        o = 0
+        while o < len(seg) - 4:
+            if seg[o : o + 2] == b"\x05\xff" and o >= 12:
+                ref_id = struct.unpack_from("<H", seg, o + 2)[0]
+                _a, _t, b = struct.unpack_from("<III", seg, o - 12)
+                records.append((ref_id, b, _ascii_name_at(seg, o)))
+                o += 4
+            else:
+                o += 1
+
+        style = next((n for _, _, n in records if _STYLE_NAME_RE.match(n.encode())), None)
+        if style is None:
+            continue
+        m = _LABEL_RE.match(style.encode())
+        if m is None:
+            continue
+        parsed = (m.group(1).decode("ascii"), int(m.group(2)), int(m.group(3)))
+        for ref_id, b, _name in records:
+            cands = id_to_idx.get(ref_id)
+            if not cands:
+                continue
+            idx = b if b in cands else cands[0]
+            votes.setdefault(idx, Counter())[parsed] += 1
+
+    return {i: c.most_common(1)[0][0] for i, c in votes.items()}
+
+
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
     """Parse per-stroke style labels from the recognition section and apply to strokes.
 
@@ -193,11 +246,17 @@ def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) ->
             stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
         return
 
-    tool, w_idx, c_idx = _dominant_style(stroke_styles)
-    width_mm, color = _style_from_label(tool, w_idx, c_idx)
-    for stroke in strokes:
+    # Handwriting pages: assign the dominant style to all strokes, but override
+    # with voted *highlighter* strokes (recovered from the markers) so the wide
+    # marker swaths don't render as black pen.  Brush sub-shades are left at the
+    # dominant style — voting them risks lightening black body text.
+    dominant = _dominant_style(stroke_styles)
+    votes = _vote_partition(strokes, data, recog_start)
+    for i, stroke in enumerate(strokes):
+        voted = votes.get(i)
+        tool, w_idx, c_idx = voted if (voted and voted[0] == "highlighter") else dominant
         stroke.tool = tool
-        stroke.width_mm, stroke.color = width_mm, color
+        stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
 
 
 def decode_ink(data: bytes) -> list[Stroke]:
