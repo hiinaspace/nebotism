@@ -1,12 +1,22 @@
-"""Generate V1–V4 structural variants of a real .nebo file for device bisection.
+"""Generate a device-bisection ladder of `.nebo` variants.
 
-V1: byte-identical re-zip of one horizontal line.nebo (validates container writing)
-V2: V1 + new random page IDs (validates ID substitution)
-V3: V2 + ink.bink replaced with synthetic single-stroke (validates BINK writer)
-V4: V2 + ink.bink replaced with full 30-stroke sweep (validates style sweep + recog)
+V1/V2 are accepted by the Kobo and render correctly; V3 (a from-scratch
+synthetic `ink.bink`) is rejected.  This script now builds synthetic ink by
+**patching a real template** `ink.bink` instead of constructing one from zeroed
+scaffolding, and emits a finer sub-ladder to localize the field the device
+validates:
 
-Copy all variants to the device and check which ones appear in the notebook library.
-The first failing rung reveals the blocking structural requirement.
+  V1   re-zip of source                         (container writing)
+  V2   V1 + new page IDs                         (ID substitution)
+  V3a  V2 + real ink, only the delta block       (geometry writer; same N/anchor/recog)
+       rewritten to draw a vertical line
+  V3b  V2 + real ink, stroke sample count N       (N-field / recog-consistency check)
+       changed (shorter stroke)
+  V3c  V3a + recognition label text swapped        (label-text validation)
+       (ballpoint-1-0 -> ballpoint-3-2, same len)
+
+Copy all to the device; "appears in library and opens" is the pass signal.
+The first failing rung names the enforced field.
 
 Usage:
     uv run python scripts/make_variants.py
@@ -14,66 +24,102 @@ Usage:
 
 from __future__ import annotations
 
-import io
-import json
-import random
-import string
 import struct
 import zipfile
 from pathlib import Path
 
 SOURCE = Path("samples/one horizontal line.nebo")
-OUT    = Path("samples/variants")
+OUT = Path("samples/variants")
 OUT.mkdir(exist_ok=True)
 
-# Content and blank page IDs in the source file.
+# Page IDs in the source file (content page + blank trailing page).
 _SRC_CONTENT_PID = "vwlajnma"
-_SRC_BLANK_PID   = "mkucdyef"
+_SRC_BLANK_PID = "mkucdyef"
 
-# ---------------------------------------------------------------------------
-# BINK constants (same as gen_nebo.py)
-# ---------------------------------------------------------------------------
-
-_BINK_HEADER = bytes.fromhex(
-    "42494e4b000500000000010000000400000001000000582004010001000000020000006d6d"
-    "01000000592004010001000000020000006d6d0100000046200401000000000001000000"
-    "542002010001000000020000006d734400000004000000000000000000000008000000"
-    "200401000400000000000000080000002004010000000000080000000400000020040100"
-    "000000000c0000000400000020020100e8030000e8030000"
-)
-
-_RECOG_JSON = (
-    b'{\n "DWShape": "freedraw",\n "DWLimited": true,\n'
-    b' "DWContentFieldName": "1/Drawing",\n "DWBeautified": false,\n'
-    b' "DWContainedBy": -1,\n "DWTagId": 6\n}'
-)
-_RECOG_TAIL = bytes.fromhex(
-    "00000000060000000000000005000000494e505554"
-    "01000000030000000000000005ff930001000000000000006900000008000000000000000e"
-    "0000004c41594f55545f5354524f4b4553"
-    "01000000030000000000000005ff930001000000000000000b00000009000000000000000b"
-    "0000000000000001000000030000000000000005ff93000100000000fe0000080000000000"
-    "000000000000"
-)
 _RECOG_MARKER = b"\x00\x00\x00\x10\x00\x00\x00active-pen-input"
 
-_TOOLS = ["ballpoint", "brush", "highlighter", "calligraphic", "fountain"]
-_WIDTH_MM  = 1440 / 300 * 25.4
-_HEIGHT_MM = 1920 / 300 * 25.4
-_N_TOOL_ROWS = 5; _N_WIDTH_COLS = 5; _N_COLOR_COLS = 5
-_MARGIN_LEFT = 8.0; _MARGIN_TOP = 8.0
-_CELL_W = (_WIDTH_MM  - _MARGIN_LEFT - 4.0) / _N_WIDTH_COLS
-_CELL_H = (_HEIGHT_MM - _MARGIN_TOP  - 4.0) / (_N_TOOL_ROWS + 1)
-_STROKE_LEN_MM = 16.0; _STROKE_SAMPLES = 50; _STROKE_FORCE = 78
-_DX = int(round(_STROKE_LEN_MM / _STROKE_SAMPLES / 0.002)); _DY = 0
+# Per-page metadata field offsets, relative to the start of the 45-byte block
+# at file offset 168 (i.e. file_offset - 168).
+_META_ANCHOR_X = 189 - 168
+_META_ANCHOR_Y = 193 - 168
+_META_N = 203 - 168
+_META_DX0 = 209 - 168
+_META_DY0 = 211 - 168
 
 
-def _random_pid() -> str:
-    return "".join(random.choices(string.ascii_lowercase, k=8))
+class InkTemplate:
+    """A real single-stroke `ink.bink`, patchable in place.
+
+    Preserves every byte we do not understand (metadata 176-188, the pre-magic
+    `d90e` session bytes, the recognition envelope) and exposes only the stroke
+    geometry / label for rewriting.
+    """
+
+    def __init__(self, raw: bytes) -> None:
+        self.raw = raw
+        self.header = raw[0:168]
+        self.meta = bytearray(raw[168:213])
+        self.n1 = struct.unpack_from("<H", self.meta, _META_N)[0]
+        self.anchor = (
+            struct.unpack_from("<f", self.meta, _META_ANCHOR_X)[0],
+            struct.unpack_from("<f", self.meta, _META_ANCHOR_Y)[0],
+        )
+        data_end = 213 + self.n1 * 5
+        self.data = raw[213:data_end]
+        recog_start = raw.find(_RECOG_MARKER, 213)
+        assert recog_start == data_end, (recog_start, data_end)
+        self.recog = raw[recog_start:]
+
+    # --- helpers -----------------------------------------------------------
+    @staticmethod
+    def _pack_block(dx: list[int], dy: list[int], force: list[int]) -> bytes:
+        n = len(dx)
+        return struct.pack(f"<{n}h", *dx) + struct.pack(f"<{n}h", *dy) + bytes(force)
+
+    def _split_block(self) -> tuple[list[int], list[int], list[int]]:
+        n = self.n1
+        dx = list(struct.unpack_from(f"<{n}h", self.data, 0))
+        dy = list(struct.unpack_from(f"<{n}h", self.data, n * 2))
+        force = list(self.data[n * 4 : n * 5])
+        return dx, dy, force
+
+    # --- variant builders --------------------------------------------------
+    def with_deltas(self, dx: list[int], dy: list[int], force: list[int]) -> bytes:
+        """V3a: same N / anchor / recog; only the delta block changes."""
+        assert len(dx) == len(dy) == len(force) == self.n1
+        meta = bytearray(self.meta)
+        struct.pack_into("<h", meta, _META_DX0, dx[0])
+        struct.pack_into("<h", meta, _META_DY0, dy[0])
+        return self.header + bytes(meta) + self._pack_block(dx, dy, force) + self.recog
+
+    def with_stroke_count(self, n: int, dx: list[int], dy: list[int], force: list[int]) -> bytes:
+        """V3b: change N; patch the N field and regenerate the block. Recog verbatim."""
+        assert len(dx) == len(dy) == len(force) == n
+        meta = bytearray(self.meta)
+        struct.pack_into("<H", meta, _META_N, n)
+        struct.pack_into("<h", meta, _META_DX0, dx[0])
+        struct.pack_into("<h", meta, _META_DY0, dy[0])
+        return self.header + bytes(meta) + self._pack_block(dx, dy, force) + self.recog
+
+    def with_label(self, new_label: bytes, ink: bytes) -> bytes:
+        """V3c: swap the recognition label text (same length) in an existing ink blob."""
+        old = b"ballpoint-1-0"
+        assert len(new_label) == len(old), "label swap must preserve length for V3c"
+        idx = ink.find(old)
+        assert idx > 0, "template label not found"
+        return ink[:idx] + new_label + ink[idx + len(old) :]
 
 
-def _rename_pids(data: dict[str, bytes], old_c: str, old_b: str,
-                 new_c: str, new_b: str) -> dict[str, bytes]:
+def _random_pid(seed: int) -> str:
+    import random
+
+    rng = random.Random(seed)
+    return "".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=8))
+
+
+def _rename_pids(
+    data: dict[str, bytes], old_c: str, old_b: str, new_c: str, new_b: str
+) -> dict[str, bytes]:
     result: dict[str, bytes] = {}
     for name, blob in data.items():
         new_name = name.replace(old_c, new_c).replace(old_b, new_b)
@@ -84,124 +130,59 @@ def _rename_pids(data: dict[str, bytes], old_c: str, old_b: str,
     return result
 
 
-def _encode_stroke_data(n: int, dx: int, dy: int, force: int) -> bytes:
-    return struct.pack(f"<{n}h", *([dx] * n)) + struct.pack(f"<{n}h", *([dy] * n)) + bytes([force] * n)
-
-
-def _compact_header(ax: float, ay: float, n: int) -> bytes:
-    h = bytearray(30)
-    struct.pack_into("<f", h, 6, ax); struct.pack_into("<f", h, 10, ay)
-    h[16] = 0x49; h[17] = 0x0c
-    struct.pack_into("<H", h, 20, n); struct.pack_into("<h", h, 26, _DX)
-    return bytes(h)
-
-
-def _page_meta_block(n_strokes: int, ax: float, ay: float, n1: int) -> bytes:
-    m = bytearray(45)
-    struct.pack_into("<I", m, 0, 3); m[5] = min(n_strokes, 255)
-    struct.pack_into("<I", m, 16, 9)
-    struct.pack_into("<f", m, 21, ax); struct.pack_into("<f", m, 25, ay)
-    struct.pack_into("<H", m, 35, n1); struct.pack_into("<h", m, 41, _DX)
-    return bytes(m)
-
-
-def _label_entry(name: str) -> bytes:
-    nb = name.encode()
-    return struct.pack("<IIIIIIIIII", 1, 3, 0, 0x0093FF05, 1, 0, 12, 0, 0, len(nb)) + nb
-
-
-def _build_sweep_ink() -> tuple[bytes, list[tuple[str, int, int, float, float]]]:
-    strokes = []
-    for row, tool in enumerate(_TOOLS):
-        for col in range(_N_WIDTH_COLS):
-            x = _MARGIN_LEFT + col * _CELL_W + (_CELL_W - _STROKE_LEN_MM) / 2
-            y = _MARGIN_TOP + row * _CELL_H + _CELL_H / 2
-            strokes.append((tool, col, 0, x, y))
-    for col in range(_N_COLOR_COLS):
-        x = _MARGIN_LEFT + col * _CELL_W + (_CELL_W - _STROKE_LEN_MM) / 2
-        y = _MARGIN_TOP + (_N_TOOL_ROWS) * _CELL_H + _CELL_H / 2
-        strokes.append(("ballpoint", 2, col, x, y))
-
-    buf = io.BytesIO()
-    buf.write(_BINK_HEADER)
-    _, _, _, x0, y0 = strokes[0]
-    buf.write(_page_meta_block(len(strokes), x0, y0, _STROKE_SAMPLES))
-    buf.write(_encode_stroke_data(_STROKE_SAMPLES, _DX, _DY, _STROKE_FORCE))
-    for _, _, _, x, y in strokes[1:]:
-        buf.write(_compact_header(x, y, _STROKE_SAMPLES))
-        buf.write(_encode_stroke_data(_STROKE_SAMPLES, _DX, _DY, _STROKE_FORCE))
-    labels = [f"{t}-{w}-{c}" for t, w, c, _, _ in strokes]
-    parts = [_RECOG_MARKER] + [_label_entry(l) for l in labels]
-    for name, u6, u7, u8 in [("INPUT",0,12,1),("NON_TEXT_STROKES",0,103,3),("DIAGRAM",0,103,5)]:
-        nb = name.encode()
-        parts.append(struct.pack("<IIIIIIIIII",1,3,0,0x0093FF05,1,0,u6,u7,u8,len(nb))+nb)
-    json_hdr = struct.pack("<IIIIII", 1, 3, 0, 0x0093FF05, 1, len(_RECOG_JSON))
-    parts += [json_hdr + _RECOG_JSON, _RECOG_TAIL]
-    buf.write(b"".join(parts))
-    return buf.getvalue(), strokes
-
-
-def _build_single_stroke_ink() -> bytes:
-    buf = io.BytesIO()
-    buf.write(_BINK_HEADER)
-    x0, y0 = 30.0, 80.0
-    buf.write(_page_meta_block(1, x0, y0, _STROKE_SAMPLES))
-    buf.write(_encode_stroke_data(_STROKE_SAMPLES, _DX, _DY, _STROKE_FORCE))
-    lbl = b"ballpoint-1-0"
-    hdr = struct.pack("<IIIIIIIIII", 1, 3, 0, 0x0093FF05, 1, 0, 12, 0, 0, len(lbl))
-    parts = [_RECOG_MARKER, hdr + lbl]
-    for name, u6, u7, u8 in [("INPUT",0,12,1),("NON_TEXT_STROKES",0,103,3),("DIAGRAM",0,103,5)]:
-        nb = name.encode()
-        parts.append(struct.pack("<IIIIIIIIII",1,3,0,0x0093FF05,1,0,u6,u7,u8,len(nb))+nb)
-    json_hdr = struct.pack("<IIIIII", 1, 3, 0, 0x0093FF05, 1, len(_RECOG_JSON))
-    parts += [json_hdr + _RECOG_JSON, _RECOG_TAIL]
-    buf.write(b"".join(parts))
-    return buf.getvalue()
-
-
-def write_zip(path: Path, entries: dict[str, bytes], compress: bool = True) -> None:
-    comp = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
-    with zipfile.ZipFile(path, "w", comp) as zf:
+def write_zip(path: Path, entries: dict[str, bytes]) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, data in entries.items():
             zf.writestr(name, data)
     print(f"  {path.name}: {path.stat().st_size} bytes, {len(entries)} entries")
 
 
 def main() -> None:
-    random.seed(99)
-
     with zipfile.ZipFile(SOURCE) as src:
         entries = {info.filename: src.read(info.filename) for info in src.infolist()}
+
+    tmpl = InkTemplate(entries[f"pages/{_SRC_CONTENT_PID}/ink.bink"])
+    print(f"template: N={tmpl.n1} anchor={tmpl.anchor} recog={len(tmpl.recog)}B")
+    print()
 
     print("Generating bisection ladder in samples/variants/")
     print()
 
-    # V1: byte-identical re-zip (DEFLATE compression, same order)
+    # V1: byte-identical re-zip (DEFLATE)
     print("V1: re-zip of source (validates container writing)")
-    write_zip(OUT / "v1_rezip.nebo", entries, compress=True)
+    write_zip(OUT / "v1_rezip.nebo", entries)
 
-    # V2: V1 + new page IDs
+    # V2: new page IDs
     print("V2: new page IDs (validates ID substitution)")
-    new_c, new_b = _random_pid(), _random_pid()
+    new_c, new_b = _random_pid(1), _random_pid(2)
     entries_v2 = _rename_pids(entries, _SRC_CONTENT_PID, _SRC_BLANK_PID, new_c, new_b)
-    write_zip(OUT / "v2_new_ids.nebo", entries_v2, compress=True)
+    write_zip(OUT / "v2_new_ids.nebo", entries_v2)
+    ink_path = f"pages/{new_c}/ink.bink"
 
-    # V3: V2 + synthetic single-stroke ink.bink
-    print("V3: synthetic 1-stroke ink (validates BINK writer)")
-    entries_v3 = dict(entries_v2)
-    entries_v3[f"pages/{new_c}/ink.bink"] = _build_single_stroke_ink()
-    write_zip(OUT / "v3_single_stroke.nebo", entries_v3, compress=True)
+    # V3a: real ink, only delta block changed -> draw a vertical line (swap axes).
+    print("V3a: real ink, delta block rewritten (geometry writer)")
+    dx, dy, force = tmpl._split_block()
+    ink_v3a = tmpl.with_deltas(dy, dx, force)  # swap dx<->dy => vertical line
+    write_zip(OUT / "v3a_delta_only.nebo", {**entries_v2, ink_path: ink_v3a})
 
-    # V4: V2 + 30-stroke sweep ink.bink
-    print("V4: 30-stroke sweep ink (validates full sweep + recog section)")
-    sweep_ink, _ = _build_sweep_ink()
-    entries_v4 = dict(entries_v2)
-    entries_v4[f"pages/{new_c}/ink.bink"] = sweep_ink
-    write_zip(OUT / "v4_sweep_ink.nebo", entries_v4, compress=True)
+    # V3b: change stroke sample count N (shorter stroke, same horizontal shape).
+    print("V3b: stroke count N changed (N-field / recog consistency)")
+    n2 = tmpl.n1 // 2
+    dx2 = dx[:n2]
+    dy2 = dy[:n2]
+    f2 = force[:n2]
+    ink_v3b = tmpl.with_stroke_count(n2, dx2, dy2, f2)
+    write_zip(OUT / "v3b_short_n.nebo", {**entries_v2, ink_path: ink_v3b})
+
+    # V3c: V3a + recognition label text swapped (same length).
+    print("V3c: recognition label text swapped (label validation)")
+    ink_v3c = tmpl.with_label(b"ballpoint-3-2", ink_v3a)
+    write_zip(OUT / "v3c_label_swap.nebo", {**entries_v2, ink_path: ink_v3c})
 
     print()
     print("Copy to device: cp samples/variants/*.nebo '/run/media/s/KOBOeReader/My Notebooks/'")
-    print("Check which appear in the library to identify the first failing rung.")
+    print("Pass = appears in library and opens. First failing rung names the enforced field.")
+    print("Expected on success: V3a renders a VERTICAL line; V3b a SHORTER line.")
 
 
 if __name__ == "__main__":

@@ -38,8 +38,8 @@ _FOUNTAIN_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
 # Ink color palette measured from device GT PNG exports (Kobo Sage = grayscale e-ink).
 # RGBA, alpha=255 (opaque). Same grayscale shades used by all pen/highlight tools.
 _INK_COLORS: list[tuple[int, int, int, int]] = [
-    (0,   0,   0,   255),  # 0: Black
-    (82,  82,  82,  255),  # 1: Dark gray
+    (0, 0, 0, 255),  # 0: Black
+    (82, 82, 82, 255),  # 1: Dark gray
     (134, 134, 134, 255),  # 2: Medium gray
     (178, 178, 178, 255),  # 3: Light gray
     (218, 218, 218, 255),  # 4: Very light gray
@@ -55,7 +55,9 @@ _TOOL_WIDTHS: dict[str, list[float]] = {
 }
 
 
-def _style_from_label(tool: str, width_idx: int, color_idx: int) -> tuple[float, tuple[int, int, int, int]]:
+def _style_from_label(
+    tool: str, width_idx: int, color_idx: int
+) -> tuple[float, tuple[int, int, int, int]]:
     """Return (width_mm, rgba) from a parsed recognition label."""
     widths = _TOOL_WIDTHS.get(tool, _BALLPOINT_WIDTHS)
     w = widths[width_idx] if 0 <= width_idx < len(widths) else widths[-1]
@@ -63,14 +65,30 @@ def _style_from_label(tool: str, width_idx: int, color_idx: int) -> tuple[float,
     return w, c
 
 
+def _dominant_style(styles: list[tuple[str, int, int]]) -> tuple[str, int, int]:
+    """Pick a single dominant style for pages where strokes outnumber labels.
+
+    Ranks by (color index, is-highlighter, width index) and takes the minimum:
+    the darkest colour, preferring a non-highlighter tool, ties broken toward the
+    thinner width.  This avoids the failure mode where a near-white highlighter
+    session (e.g. ``highlighter-4-4`` = colour 218) is chosen and paints the whole
+    page invisible, while still rendering visibly on black-dominant pages.
+    """
+    return min(styles, key=lambda s: (s[2], s[0] == "highlighter", s[1]))
+
+
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
     """Parse per-stroke style labels from the recognition section and apply to strokes.
 
-    Simple pages have one label per group (one active-pen-input session per tool switch).
-    When #labels == #strokes the mapping is 1:1.  When fewer labels than strokes exist,
-    the labels mark style-change boundaries: stroke i gets label i if i < #labels, then
-    all remaining strokes inherit the LAST seen label (the most recently drawn session,
-    which tends to dominate multi-session pages like effectiveslop).
+    Each ``active-pen-input`` group is one pen session.  Simple pages have one
+    session per stroke, so #labels == #strokes and the mapping is 1:1 (correct).
+
+    On complex pages a session spans many strokes and the per-stroke partition is
+    NOT recoverable from the recognition section (the reference records overlap
+    across groups; stroke headers carry no group tag — see FORMAT.md).  In that
+    case we assign a single dominant style (see :func:`_dominant_style`) to every
+    stroke.  This is a deliberate heuristic, superseded only once the page.bdom
+    stroke→style mapping is reverse-engineered.
     """
     section = data[recog_start:]
     stroke_styles: list[tuple[str, int, int]] = []
@@ -81,11 +99,18 @@ def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) ->
     if not stroke_styles:
         return
 
-    last_style = stroke_styles[-1]
-    for i, stroke in enumerate(strokes):
-        tool, w_idx, c_idx = stroke_styles[i] if i < len(stroke_styles) else last_style
+    if len(stroke_styles) == len(strokes):
+        # One pen session per stroke: 1:1 positional mapping is exact.
+        for stroke, (tool, w_idx, c_idx) in zip(strokes, stroke_styles, strict=True):
+            stroke.tool = tool
+            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
+        return
+
+    tool, w_idx, c_idx = _dominant_style(stroke_styles)
+    width_mm, color = _style_from_label(tool, w_idx, c_idx)
+    for stroke in strokes:
         stroke.tool = tool
-        stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
+        stroke.width_mm, stroke.color = width_mm, color
 
 
 def decode_ink(data: bytes) -> list[Stroke]:
@@ -163,7 +188,9 @@ def decode_ink(data: bytes) -> list[Stroke]:
                 and data_end <= recog_start
             ):
                 candidate = _decode_freedraw(data, hdr + 30, n2, ax2, ay2)
-                if candidate.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate.points):
+                if candidate.points and all(
+                    -20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate.points
+                ):
                     strokes.append(candidate)
                     pos = data_end
                     continue
@@ -174,7 +201,9 @@ def decode_ink(data: bytes) -> list[Stroke]:
             data_end_f = magic_idx + 8 + n_f * 8
             if 1 <= n_f <= 10000 and data_end_f <= recog_start:
                 candidate_f = _decode_abs_float32(data, magic_idx + 8, n_f)
-                if candidate_f.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate_f.points):
+                if candidate_f.points and all(
+                    -20 <= p.x <= 300 and -20 <= p.y <= 300 for p in candidate_f.points
+                ):
                     strokes.append(candidate_f)
                     pos = data_end_f
                     continue

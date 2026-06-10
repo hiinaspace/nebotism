@@ -1,7 +1,7 @@
 """Render a Document page to a PIL RGBA Image.
 
 Rendering strategy:
-  - ballpoint / fountain: Pillow draw.line with round joins and caps — fully solid.
+  - ballpoint / fountain: round stamp chain, solid, with geometric end-taper.
   - brush: round stamp chain with per-point, force-modulated width.
   - highlighter: tilted ellipse stamps at 45° (NE-SW).
   - calligraphic: tilted ellipse stamps at 45° (NE-SW).
@@ -195,36 +195,58 @@ def _render_stamp_stroke(
             stamp_mm(p0.x + t * (p1.x - p0.x), p0.y + t * (p1.y - p0.y))
 
 
-def _render_line_stroke(
-    draw: ImageDraw.ImageDraw,
+_LINE_TOOLS = frozenset({"ballpoint", "fountain"})
+
+# Geometric end-taper for line tools.  Device strokers thin the ink toward
+# stroke ends (pen lift-off) even when the force channel is flat 0 (as in
+# trolleytest).  Width ramps from _TAPER_END_FRAC at each tip up to full over
+# _TAPER_LEN_MM of path length.
+_TAPER_LEN_MM: float = 1.0
+_TAPER_END_FRAC: float = 0.25
+
+
+def _render_tapered_line_stroke(
+    canvas: Image.Image,
     stroke: Stroke,
     color: tuple[int, int, int, int],
     width_px: float,
     px_per_mm: float,
+    cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image],
 ) -> None:
-    """Render a stroke as a filled line with round joins and caps.
-
-    Uses Pillow's draw.line(joint='curve') which fills corners fully,
-    plus explicit circles at start/end for round caps. This gives ~100%
-    coverage along the stroke path, matching the GT rendering more closely
-    than a stamp chain.
-    """
-    if not stroke.points:
-        return
+    """Render a line-tool stroke as a stamp chain that tapers at both ends."""
     coords = [(p.x * px_per_mm, p.y * px_per_mm) for p in stroke.points]
-    w = max(1, int(round(width_px)))
-    r = width_px / 2.0
-    if len(coords) == 1:
-        x, y = coords[0]
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+    if not coords:
         return
-    draw.line(coords, fill=color, width=w, joint="curve")
-    # Explicit round caps at both ends (draw.line doesn't add them).
-    for x, y in (coords[0], coords[-1]):
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
+    if len(coords) == 1:
+        _paste_at(canvas, _quantized_round_stamp(width_px, color, cache), *coords[0])
+        return
 
+    arc = [0.0]
+    for i in range(1, len(coords)):
+        arc.append(
+            arc[-1] + math.hypot(coords[i][0] - coords[i - 1][0], coords[i][1] - coords[i - 1][1])
+        )
+    total = arc[-1]
+    taper_px = _TAPER_LEN_MM * px_per_mm
 
-_LINE_TOOLS = frozenset({"ballpoint", "fountain"})
+    def w_at(s: float) -> float:
+        if taper_px <= 0 or total <= 0:
+            return width_px
+        f = min(s, total - s) / taper_px
+        return width_px * max(_TAPER_END_FRAC, min(1.0, f))
+
+    def stamp(x: float, y: float, d: float) -> None:
+        _paste_at(canvas, _quantized_round_stamp(d, color, cache), x, y)
+
+    stamp(coords[0][0], coords[0][1], w_at(0.0))
+    for i in range(1, len(coords)):
+        (x0, y0), (x1, y1) = coords[i - 1], coords[i]
+        seg = math.hypot(x1 - x0, y1 - y0)
+        step = max(1.0, min(w_at(arc[i - 1]), w_at(arc[i])) * 0.35)
+        n = max(1, int(math.ceil(seg / step)))
+        for j in range(1, n + 1):
+            t = j / n
+            stamp(x0 + t * (x1 - x0), y0 + t * (y1 - y0), w_at(arc[i - 1] + t * seg))
 
 
 def page_to_png(
@@ -240,7 +262,6 @@ def page_to_png(
     w = int(round(geometry.width_mm * px_per_mm))
     h = int(round(geometry.height_mm * px_per_mm))
     canvas = Image.new("RGBA", (w, h), (255, 255, 255, 255))
-    draw = ImageDraw.Draw(canvas)
 
     stamp_cache: dict[_StampKey, tuple[Image.Image, float]] = {}
     pressure_cache: dict[tuple[int, tuple[int, int, int, int]], Image.Image] = {}
@@ -252,7 +273,7 @@ def page_to_png(
         w_px = stroke.width_mm * px_per_mm
 
         if stroke.tool in _LINE_TOOLS:
-            _render_line_stroke(draw, stroke, color, w_px, px_per_mm)
+            _render_tapered_line_stroke(canvas, stroke, color, w_px, px_per_mm, pressure_cache)
         elif stroke.tool in _PRESSURE_TOOLS:
             _render_pressure_stroke(
                 canvas, stroke, stroke.width_mm, color, px_per_mm, pressure_cache
