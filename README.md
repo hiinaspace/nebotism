@@ -1,7 +1,9 @@
 # nebotism
 
-Open tools for inspecting and converting [Kobo/MyScript](https://www.myscript.com/)
-`.nebo` notebook files. Currently supports SVG and PNG export of pen strokes.
+Convert [Kobo/MyScript](https://www.myscript.com/) `.nebo` notebook files to PNG
+and SVG, without any cloud account or proprietary software. Useful for
+converting notes transferred from a Kobo ebook reader without having to run the
+excrutiatingly slow export on device.
 
 ## Status
 
@@ -9,9 +11,9 @@ Early / experimental. Tested against Kobo Sage notebooks (iink 2.0.6, format 4.0
 The format is reverse-engineered; see `FORMAT.md` for what is confirmed, uncertain, or
 unknown. Renders all pen tools (ballpoint, fountain, brush with pressure, calligraphic
 nib, highlighter) with per-stroke width/shade recovered from the recognition section.
-Recognised text is not exported.
+Recognized text is not exported.
 
-## Examples
+## Examples from my notes
 
 Device PNG export (ground truth) on the left, `nebo convert --to png --rotate 90`
 output on the right.
@@ -25,21 +27,14 @@ output on the right.
 ## Install
 
 ```sh
-pip install git+https://github.com/hiina/nebotism
+pip install git+https://github.com/hiinaspace/nebotism
 # or with uv:
-uv tool install git+https://github.com/hiina/nebotism
+uv tool install git+https://github.com/hiinaspace/nebotism
 ```
 
 Requires Python ≥ 3.11.
 
 ## Usage
-
-### Inspect a notebook
-
-```sh
-nebo inspect "My notebook.nebo"
-nebo inspect "My notebook.nebo" --json
-```
 
 ### Convert to SVG or PNG
 
@@ -66,16 +61,24 @@ pressure-sweep sample (one brush stroke, pressed progressively harder), both way
 | `--to png` | ![pressure sweep, png render](docs/examples/pressure-sweep-png.png) |
 | `--to svg` | ![pressure sweep, svg render](docs/examples/pressure-sweep-svg.png) |
 
+### Inspect a notebook
+
+```sh
+nebo inspect "My notebook.nebo"
+nebo inspect "My notebook.nebo" --json
+```
+
 ## Format documentation
 
-`FORMAT.md` is the canonical human/agent-readable specification for the `.nebo`
+[FORMAT.md](FORMAT.md) is the canonical human/agent-readable specification for the `.nebo`
 container and its `BDOM`/`BINK` binary formats. It is intended to let implementers
 write parsers in other languages without reading this Python source.
+
 
 ## Development
 
 ```sh
-git clone https://github.com/hiina/nebotism
+git clone https://github.com/hiinaspace/nebotism
 cd nebotism
 uv sync --dev
 uv run pytest
