@@ -24,18 +24,23 @@ def _stroke_css(stroke: Stroke) -> dict[str, str]:
     return attrs
 
 
-def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
-    """Return an SVG string for one page, coordinates in mm."""
-    w = f"{geometry.width_mm:.4f}mm"
-    h = f"{geometry.height_mm:.4f}mm"
-    vb = f"0 0 {geometry.width_mm:.4f} {geometry.height_mm:.4f}"
+def page_to_svg(page: Page, geometry: DeviceGeometry, rotate: int = 0) -> str:
+    """Return an SVG string for one page, coordinates in mm.
+
+    ``rotate`` turns the rendered page clockwise by 0/90/180/270 degrees
+    (for notebooks written with the device held in landscape).
+    """
+    if rotate not in (0, 90, 180, 270):
+        raise ValueError(f"rotate must be 0, 90, 180 or 270, got {rotate}")
+    pw, ph = geometry.width_mm, geometry.height_mm
+    out_w, out_h = (ph, pw) if rotate in (90, 270) else (pw, ph)
 
     root = ET.Element(
         "svg",
         xmlns=_SVG_NS,
-        width=w,
-        height=h,
-        viewBox=vb,
+        width=f"{out_w:.4f}mm",
+        height=f"{out_h:.4f}mm",
+        viewBox=f"0 0 {out_w:.4f} {out_h:.4f}",
     )
 
     # White background
@@ -44,10 +49,19 @@ def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
         "rect",
         x="0",
         y="0",
-        width=str(geometry.width_mm),
-        height=str(geometry.height_mm),
+        width=str(out_w),
+        height=str(out_h),
         fill="white",
     )
+
+    parent = root
+    if rotate:
+        transform = {
+            90: f"translate({ph:.4f} 0) rotate(90)",
+            180: f"translate({pw:.4f} {ph:.4f}) rotate(180)",
+            270: f"translate(0 {pw:.4f}) rotate(-90)",
+        }[rotate]
+        parent = ET.SubElement(root, "g", transform=transform)
 
     for stroke in page.strokes:
         if len(stroke.points) < 2:
@@ -56,7 +70,7 @@ def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
                 p = stroke.points[0]
                 r, g, b, _ = stroke.color
                 ET.SubElement(
-                    root,
+                    parent,
                     "circle",
                     cx=f"{p.x:.4f}",
                     cy=f"{p.y:.4f}",
@@ -70,7 +84,7 @@ def page_to_svg(page: Page, geometry: DeviceGeometry) -> str:
             d_parts.append(f"L {pt.x:.4f},{pt.y:.4f}")
 
         ET.SubElement(
-            root,
+            parent,
             "path",
             d=" ".join(d_parts),
             fill="none",

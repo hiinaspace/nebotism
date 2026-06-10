@@ -8,6 +8,7 @@ import sys
 import zipfile
 
 import click
+from PIL import Image
 
 from nebo.bdom import parse_page_ids
 from nebo.container import load_document
@@ -65,29 +66,41 @@ def inspect(path: str, as_json: bool) -> None:
         click.echo(f"  {e}")
 
 
+# PIL's Transpose.ROTATE_* constants are counter-clockwise.
+_PNG_ROTATE = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
+
+
 @cli.command()
 @click.argument("path", type=click.Path(exists=True))
 @click.option("--to", "fmt", type=click.Choice(["svg", "png"]), default="svg", show_default=True)
 @click.option("--out", "-o", default=None, help="Output directory (default: current dir).")
 @click.option("--dpi", default=None, type=float, help="PNG output DPI (default: GT scale ~517).")
-def convert(path: str, fmt: str, out: str | None, dpi: float | None) -> None:
+@click.option(
+    "--rotate",
+    type=click.Choice(["0", "90", "180", "270"]),
+    default="0",
+    show_default=True,
+    help="Rotate output clockwise (for notebooks written in landscape).",
+)
+def convert(path: str, fmt: str, out: str | None, dpi: float | None, rotate: str) -> None:
     """Convert a .nebo file to the specified format."""
     outdir = out or "."
     os.makedirs(outdir, exist_ok=True)
+    rot = int(rotate)
 
     doc = load_document(path)
     stem = os.path.splitext(os.path.basename(path))[0]
 
     if fmt == "svg":
         if len(doc.pages) == 1:
-            svg_text = page_to_svg(doc.pages[0], doc.geometry)
+            svg_text = page_to_svg(doc.pages[0], doc.geometry, rotate=rot)
             outfile = os.path.join(outdir, f"{stem}.svg")
             with open(outfile, "w", encoding="utf-8") as f:
                 f.write(svg_text)
             click.echo(outfile)
         else:
             for i, page in enumerate(doc.pages, 1):
-                svg_text = page_to_svg(page, doc.geometry)
+                svg_text = page_to_svg(page, doc.geometry, rotate=rot)
                 outfile = os.path.join(outdir, f"{stem}-page{i}.svg")
                 with open(outfile, "w", encoding="utf-8") as f:
                     f.write(svg_text)
@@ -97,12 +110,16 @@ def convert(path: str, fmt: str, out: str | None, dpi: float | None) -> None:
         px_per_mm = (dpi / 25.4) if dpi else GT_PX_PER_MM
         if len(doc.pages) == 1:
             img = page_to_png(doc.pages[0], doc.geometry, px_per_mm=px_per_mm)
+            if rot:
+                img = img.transpose(_PNG_ROTATE[rot])
             outfile = os.path.join(outdir, f"{stem}.png")
             img.save(outfile)
             click.echo(outfile)
         else:
             for i, page in enumerate(doc.pages, 1):
                 img = page_to_png(page, doc.geometry, px_per_mm=px_per_mm)
+                if rot:
+                    img = img.transpose(_PNG_ROTATE[rot])
                 outfile = os.path.join(outdir, f"{stem}-page{i}.png")
                 img.save(outfile)
                 click.echo(outfile)
