@@ -36,6 +36,11 @@ OUT.mkdir(exist_ok=True)
 _SRC_CONTENT_PID = "vwlajnma"
 _SRC_BLANK_PID = "mkucdyef"
 
+# Full-page diagonal template (bbox spans nearly the whole page), used by V4.
+_DIAG_SOURCE = Path("samples/one diagonal.nebo")
+_DIAG_CONTENT_PID = "scvzqwga"
+_DIAG_BLANK_PID = "bvwblkfd"
+
 _RECOG_MARKER = b"\x00\x00\x00\x10\x00\x00\x00active-pen-input"
 
 # Per-page metadata field offsets, relative to the start of the 45-byte block
@@ -196,12 +201,30 @@ def main() -> None:
     dxmm = max(abs(orig_pts[0].x - rev_pts[-1].x), abs(orig_pts[-1].x - rev_pts[0].x))
     print(f"  V3f endpoint match vs reversed original: {dxmm:.3f} mm off")
 
+    # --- V4: containment test on a full-page diagonal template ---------------
+    # The geometry gate is page.bdom's bounding box (recog carries only N-1).  The
+    # diagonal template spans nearly the whole page (x[6,111] y[14,153]); V4a keeps
+    # N, anchor and page.bdom but scales the stroke to HALF size about the anchor,
+    # so its bbox is strictly *inside* the template's.  If V4a renders, arbitrary
+    # in-bbox strokes are writable (real, if constrained, write support).
+    print("V4a: half-scale diagonal inside the template bbox (containment test)")
+    with zipfile.ZipFile(_DIAG_SOURCE) as dz:
+        dentries = {i.filename: dz.read(i.filename) for i in dz.infolist()}
+    dtmpl = InkTemplate(dentries[f"pages/{_DIAG_CONTENT_PID}/ink.bink"])
+    ddx, ddy, dforce = dtmpl._split_block()
+    half_dx = [v // 2 for v in ddx]
+    half_dy = [v // 2 for v in ddy]
+    ink_v4a = dtmpl.with_deltas(half_dx, half_dy, dforce)  # anchor preserved
+    dnc, dnb = _random_pid(3), _random_pid(4)
+    dentries_v2 = _rename_pids(dentries, _DIAG_CONTENT_PID, _DIAG_BLANK_PID, dnc, dnb)
+    dink_path = f"pages/{dnc}/ink.bink"
+    write_zip(OUT / "v4a_half_diag.nebo", {**dentries_v2, dink_path: ink_v4a})
+
     print()
     print("Copy to device: cp samples/variants/*.nebo '/run/media/s/KOBOeReader/My Notebooks/'")
-    print("Pass = lists, opens, and RENDERS ink. Decision tree:")
-    print("  V3a renders (vertical) -> geometry fully writable; byte-211 was the bug.")
-    print("  V3a blank but V3f renders -> bbox/extent constraint (in-bbox only).")
-    print("  V3a/V3f blank but V3e renders -> small changes ok; else ink.bink is hashed.")
+    print("Pass = lists, opens, and RENDERS ink. Open questions for this batch:")
+    print("  V4a renders -> page.bdom bbox is a CONTAINMENT gate; in-bbox strokes writable.")
+    print("  V4a blank   -> bbox must MATCH the stroke; page.bdom geometry needs regen.")
 
 
 if __name__ == "__main__":
