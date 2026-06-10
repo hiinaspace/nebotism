@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 from PIL import Image, ImageDraw
 
-from nebo.model import DeviceGeometry, Page, Point, Stroke
+from nebo.model import DeviceGeometry, Page, Stroke
 
 # GT-scale for Kobo Sage pages (2480×3307 px for 121.92×162.56 mm page).
 GT_PX_PER_MM: float = 2480 / (1440 / 300 * 25.4)  # ≈ 20.34
@@ -92,18 +92,17 @@ def _paste_at(canvas: Image.Image, stamp: Image.Image, x: float, y: float) -> No
 # Tools whose stroke width is modulated by per-point pen force.
 _PRESSURE_TOOLS = frozenset({"brush"})
 
-# Brush force in device exports is essentially bimodal: ~0 for pen hover/lift
-# samples and a steady drawing band around 78, with a negligible 255 tail (a few
-# pen-up artifact samples at stroke ends).  Measured from effectiveslop GT page 1:
-# brush-2-0 (nominal 2.0 mm) inks 18 px ≈ 0.885 mm at force ~78 → width fraction
-# 0.442.  Model the per-point width as linear in force, clamped:
-#   frac = clamp(_REF_FRAC * force / _FORCE_REF, _MIN_FRAC, _MAX_FRAC)
-# The floor keeps hover samples as thin connectors (never erasing the path); the
-# ceiling stops rare 255-tail artifacts from blooming into full-nominal blobs.
-_FORCE_REF: float = 78.0
-_REF_FRAC: float = 0.442
-_MIN_FRAC: float = 0.15
-_MAX_FRAC: float = 0.70
+# Brush is pressure-modulated.  A pressure-sweep capture (one stroke pressed
+# light→hard, GT-measured thickness vs the per-point pressure) shows width is
+# linear in pressure through the origin: thickness ≈ nominal × force / _FORCE_REF,
+# where _FORCE_REF ≈ 76 (255 × 0.30) is the normal drawing force at which the
+# rendered width equals the GT-measured nominal (_BRUSH_WIDTHS).  Verified across
+# the range: force 255 → 3.3× nominal (2.95 mm vs 0.88 mm at normal), force 127 →
+# 1.7×.  frac = clamp(force / _FORCE_REF, _MIN_FRAC, _MAX_FRAC).  The floor keeps
+# hover samples (force 0) as thin connectors; the ceiling admits full hard presses.
+_FORCE_REF: float = 76.0
+_MIN_FRAC: float = 0.12
+_MAX_FRAC: float = 3.4
 
 # Quantize per-point stamp diameters to this many px when caching stamps, so a
 # pressure stroke reuses a handful of stamp images instead of one per point.
@@ -111,7 +110,7 @@ _DIAM_QUANT_PX: float = 1.0
 
 
 def _pressure_frac(force: int) -> float:
-    frac = _REF_FRAC * force / _FORCE_REF
+    frac = force / _FORCE_REF
     if frac < _MIN_FRAC:
         return _MIN_FRAC
     if frac > _MAX_FRAC:
@@ -145,20 +144,29 @@ def _render_pressure_stroke(
     if not pts:
         return
 
-    def w_px(p: Point) -> float:
-        return nominal_w_mm * _pressure_frac(p.force) * px_per_mm
+    # Median-smooth the force channel: real presses are sustained, but stroke ends
+    # carry isolated force-255 footer artifacts that would otherwise bloom into
+    # blobs at the (deliberately high) pressure ceiling.
+    raw = [p.force for p in pts]
+    forces = [
+        sorted(raw[max(0, i - 3) : i + 4])[(min(len(raw), i + 4) - max(0, i - 3)) // 2]
+        for i in range(len(raw))
+    ]
+
+    def w_px(i: int) -> float:
+        return nominal_w_mm * _pressure_frac(forces[i]) * px_per_mm
 
     def stamp_at(xm: float, ym: float, d_px: float) -> None:
         stamp = _quantized_round_stamp(d_px, color, cache)
         _paste_at(canvas, stamp, xm * px_per_mm, ym * px_per_mm)
 
-    stamp_at(pts[0].x, pts[0].y, w_px(pts[0]))
+    stamp_at(pts[0].x, pts[0].y, w_px(0))
     for i in range(1, len(pts)):
         p0, p1 = pts[i - 1], pts[i]
         dx = (p1.x - p0.x) * px_per_mm
         dy = (p1.y - p0.y) * px_per_mm
         dist = math.hypot(dx, dy)
-        w0, w1 = w_px(p0), w_px(p1)
+        w0, w1 = w_px(i - 1), w_px(i)
         step = max(1.0, min(w0, w1) * 0.4)
         n = max(1, int(math.ceil(dist / step)))
         for j in range(1, n + 1):

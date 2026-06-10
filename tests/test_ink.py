@@ -95,6 +95,20 @@ class TestBlankPage:
         assert strokes == []
 
 
+class TestTypeFPressure:
+    """The pressure sweep is a single type-F brush stroke (absolute float32) whose
+    per-point pressure lives in the trailer; it must decode as varying force, not 0."""
+
+    def _stroke(self):
+        ss = decode_ink(read_bink("pressure sweep.nebo", "wojyjpca"))
+        return max(ss, key=lambda s: len(s.points))
+
+    def test_pressure_varies(self):
+        forces = [p.force for p in self._stroke().points]
+        assert min(forces) > 0, "type-F per-point pressure should not decode as 0"
+        assert max(forces) - min(forces) > 100, "light→hard sweep should span a wide force range"
+
+
 class TestStylePartition:
     """Black/gray/black capture: the black style's marker references the two
     non-contiguous strokes {0, 2}; gray references {1}. Verifies the recognition

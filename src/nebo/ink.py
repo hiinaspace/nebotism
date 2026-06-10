@@ -31,13 +31,15 @@ _LABEL_RE = re.compile(rb"([a-z]+(?:-[a-z]+)*)-(\d+)-(\d+)")
 # Anchored form used to recognise a *style* label as a whole entry name.
 _STYLE_NAME_RE = re.compile(rb"^[a-z]+(?:-[a-z]+)*-\d+-\d+$")
 
-# Pen widths in mm (indices 0–4, Extra Fine → Extra Bold).
-# Measured from device GT exports at 100 DPI (scale 20.34 px/mm).
+# Pen widths in mm (indices 0–4, Extra Fine → Extra Bold), measured from device GT
+# exports (scale 20.34 px/mm) of per-tool width sweeps (5 isolated strokes each).
+# Brush is pressure-modulated: its values are the width at *normal* drawing force
+# (~76/255); the renderer scales by force/_FORCE_REF (see render/png.py).
 _BALLPOINT_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
-_BRUSH_WIDTHS: list[float] = [0.5, 1.0, 2.0, 4.0, 8.0]
+_BRUSH_WIDTHS: list[float] = [0.20, 0.39, 0.54, 0.74, 0.93]
 _HIGHLIGHTER_WIDTHS: list[float] = [1.8, 2.8, 4.5, 5.2, 6.5]
-_CALLIGRAPHIC_WIDTHS: list[float] = [0.3, 0.6, 1.0, 2.0, 3.5]
-_FOUNTAIN_WIDTHS: list[float] = [0.3, 0.5, 0.7, 0.85, 1.3]
+_CALLIGRAPHIC_WIDTHS: list[float] = [0.25, 0.49, 0.74, 1.03, 1.28]
+_FOUNTAIN_WIDTHS: list[float] = [0.15, 0.25, 0.34, 0.44, 0.59]
 
 # Ink color palette measured from device GT PNG exports (Kobo Sage = grayscale e-ink).
 # RGBA, alpha=255 (opaque). Same grayscale shades used by all pen/highlight tools.
@@ -374,14 +376,28 @@ def _decode_dot(data: bytes) -> Stroke:
 
 
 def _decode_abs_float32(data: bytes, offset: int, n: int) -> Stroke:
-    """Decode one type-F stroke stored as n absolute float32 XY pairs (no force channel)."""
+    """Decode one type-F stroke: n absolute float32 XY pairs, then a trailer whose
+    first n float32 are per-point pressure (0..1).
+
+    The pressure trailer is what type-B encodes inline as the u8 force channel;
+    a normal drawing press reads ~0.30 (≈ type-B force 78/255).  We rescale it to
+    the same 0–255 force units so the renderer's pressure model is uniform.  Pages
+    with no pressure (e.g. trolleytest) store 0.0 here → force 0, which is correct.
+    """
     points: list[Point] = []
+    pressure_base = offset + n * 8
+    has_pressure = pressure_base + n * 4 <= len(data)
     for i in range(n):
         x = struct.unpack_from("<f", data, offset + i * 8)[0]
         y = struct.unpack_from("<f", data, offset + i * 8 + 4)[0]
         if math.isnan(x) or math.isnan(y):
             break
-        points.append(Point(x, y))
+        force = 0
+        if has_pressure:
+            pr = struct.unpack_from("<f", data, pressure_base + i * 4)[0]
+            if 0.0 <= pr <= 1.0:
+                force = round(pr * 255)
+        points.append(Point(x, y, force))
     return Stroke(points)
 
 
