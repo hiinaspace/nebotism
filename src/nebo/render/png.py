@@ -108,6 +108,14 @@ _MAX_FRAC: float = 3.4
 # pressure stroke reuses a handful of stamp images instead of one per point.
 _DIAM_QUANT_PX: float = 1.0
 
+# A smoothed force below this is pen-up / hover, not a press.
+_PEN_DOWN_MIN: int = 8
+
+# GT brush strokes sharpen to a point at pen-lift: the ink tapers to ~0 along
+# the trailing force-0 pen-up samples, which trace the lift-off path.  Big fast
+# strokes carry a long pen-up tail (long taper); cramped handwriting a short
+# one (blunt end) — so the taper length is the tail's own arc, not a constant.
+
 
 def _pressure_frac(force: int) -> float:
     frac = force / _FORCE_REF
@@ -144,17 +152,46 @@ def _render_pressure_stroke(
     if not pts:
         return
 
-    # Median-smooth the force channel: real presses are sustained, but stroke ends
-    # carry isolated force-255 footer artifacts that would otherwise bloom into
-    # blobs at the (deliberately high) pressure ceiling.
+    arc = [0.0]
+    for i in range(1, len(pts)):
+        arc.append(arc[-1] + math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y))
+    total = arc[-1]
+
+    # Pen-up tail: the trailing run of samples that are not plausible presses —
+    # force ~0 (hover) or exactly 255 (lift-off artifact; a *real* hard press
+    # decays through intermediate values instead, e.g. 251, 219, 192 in the
+    # pressure sweep).  The device tapers the ink to a point along this run.
     raw = [p.force for p in pts]
+    k = len(raw) - 1
+    while k >= 0 and (raw[k] < _PEN_DOWN_MIN or raw[k] == 255):
+        k -= 1
+
+    if k < 0:
+        # No press at all: such strokes still ink at full width on the device
+        # (GT: an all-force-0 stroke renders identically to its neighbours), so
+        # force 0 means "no pressure data", not "thin".
+        raw = [int(_FORCE_REF)] * len(raw)
+        tail_start = total
+    else:
+        # Hold the last pressed width through the tail and taper it to a point
+        # along the tail's path, instead of dropping to a _MIN_FRAC whisker.
+        for i in range(k + 1, len(raw)):
+            raw[i] = raw[k]
+        tail_start = arc[k]
+
+    # Median-smooth the force channel: real presses are sustained, but isolated
+    # mid-stroke force spikes would otherwise bloom into blobs at the
+    # (deliberately high) pressure ceiling.
     forces = [
         sorted(raw[max(0, i - 3) : i + 4])[(min(len(raw), i + 4) - max(0, i - 3)) // 2]
         for i in range(len(raw))
     ]
 
     def w_px(i: int) -> float:
-        return nominal_w_mm * _pressure_frac(forces[i]) * px_per_mm
+        w = nominal_w_mm * _pressure_frac(forces[i]) * px_per_mm
+        if arc[i] > tail_start and total > tail_start:
+            w *= (total - arc[i]) / (total - tail_start)
+        return w
 
     def stamp_at(xm: float, ym: float, d_px: float) -> None:
         stamp = _quantized_round_stamp(d_px, color, cache)

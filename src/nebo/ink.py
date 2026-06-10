@@ -524,4 +524,15 @@ def _decode_freedraw(data: bytes, offset: int, n: int, ax: float, ay: float) -> 
         cy += dy * _DELTA_SCALE
         points.append(Point(cx, cy, force))
 
+    # The big-delta cut above can leave 1-3 metadata-footer samples that happen
+    # to decode as small deltas, hooking the stroke end sideways.  Signature: the
+    # trailing pen-up run (>= 2 samples at force 0) followed by a sample at force
+    # >= 128 — a press never resumes after lift-off, so these are footer bytes.
+    z = len(points) - 1
+    while z >= 0 and points[z].force != 0:
+        z -= 1
+    tail = len(points) - 1 - z
+    if 1 <= tail <= 3 and z >= 1 and points[z - 1].force == 0 and points[z + 1].force >= 128:
+        del points[z + 1 :]
+
     return Stroke(points)
