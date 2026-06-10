@@ -95,65 +95,131 @@ def _ascii_name_at(section: bytes, start: int, window: int = 28) -> str:
     return ""
 
 
+def _iter_recog_entries(section: bytes):
+    """Tokenize the recognition section's uniform entry stream.
+
+    Grammar (little-endian throughout)::
+
+        entry  := count:u32  tuple{count}  body
+        tuple  := 16 bytes; the common form is (3:u32, first:u32, 05 ff, ref:u16,
+                  last:u32) — a node-id RANGE [first..last] with `ref` a checksum
+                  of the range's last stroke (its point_count - 1, +3 for type-B
+                  strokes whose 3 trailing pen-up samples we truncate).  Rare
+                  variant tuples use other type/ref tags but keep first/last at
+                  the same offsets.
+        body   := 0:u32 id2:u32 id3:u32 0:u32 namelen:u32 name      (named entry)
+                | jsonlen:u32 json                                  (JSON payload)
+
+    The 23-byte ``active-pen-input`` "marker" is itself just an entry whose name
+    is ``active-pen-input``; the stream is uniform across the whole section.
+    Yields ``(ranges, name)`` where ranges is a list of ``(first, last, ref)``
+    (ref is None for variant tuples).  Resyncs byte-by-byte on malformed data.
+    """
+    o = 0
+    end = len(section)
+    while o + 24 <= end:
+        cnt = struct.unpack_from("<I", section, o)[0]
+        if 1 <= cnt <= 4096 and o + 4 + cnt * 16 + 4 <= end:
+            ranges: list[tuple[int, int, int | None]] = []
+            p = o + 4
+            ok = True
+            for t in range(cnt):
+                typ, first = struct.unpack_from("<II", section, p)
+                last = struct.unpack_from("<I", section, p + 12)[0]
+                if typ == 3 and section[p + 8 : p + 10] == b"\x05\xff":
+                    ref: int | None = struct.unpack_from("<H", section, p + 10)[0]
+                elif t > 0 and first <= last < 1 << 24:
+                    # Variant tuple (different type/ref tags, same id layout).
+                    # Only allowed mid-entry: the first tuple must be canonical
+                    # or we would misparse arbitrary data as an entry.
+                    ref = None
+                else:
+                    ok = False
+                    break
+                if first > last:
+                    ok = False
+                    break
+                ranges.append((first, last, ref))
+                p += 16
+            if ok and p + 4 <= end:
+                nxt = struct.unpack_from("<I", section, p)[0]
+                if nxt == 0 and p + 20 <= end:
+                    z2, nl = struct.unpack_from("<II", section, p + 12)
+                    if z2 == 0 and 0 < nl < 200 and p + 20 + nl <= end:
+                        name = section[p + 20 : p + 20 + nl]
+                        if all(32 <= c < 127 for c in name):
+                            yield ranges, name
+                            o = p + 20 + nl
+                            continue
+                elif 0 < nxt < 1 << 20 and p + 4 + nxt <= end:
+                    # JSON payload entry; not a style label, skip its body.
+                    o = p + 4 + nxt
+                    continue
+        o += 1
+
+
 def _parse_style_partition(
     strokes: list[Stroke], data: bytes, recog_start: int
 ) -> dict[int, tuple[str, int, int]] | None:
     """Recover the exact per-stroke style map from the recognition section.
 
-    Each ``active-pen-input`` style marker lists the strokes drawn in that style as
-    ``05 ff`` records whose preceding 12 bytes are ``(A, 3, B)`` — A is the group's
-    stroke count, B is the stroke index, and the trailing ``u16`` id equals the
-    stroke's ``point_count - 1``.  The group ends at the record carrying the
-    ``<tool>-<w>-<c>`` style name (verified on a black/gray/black capture: the black
-    style's marker references non-contiguous strokes {0, 2}, gray references {1}).
+    Every pen style used on a page gets one entry named ``<tool>-<w>-<c>`` whose
+    tuples list the style's strokes as *node-id ranges*.  Node ids enumerate the
+    page's recognition-tree nodes; stroke leaves get consecutive ids in draw
+    order, but interleaved non-stroke nodes leave gaps and the base offset varies
+    per page.  The mapping that works on every ground-truth capture (black/gray/
+    black 3-stroke, 3x3 style grid, alternating words, 220-stroke slide): the
+    union of all style ranges is exactly the stroke ids — sort them and the k-th
+    smallest id is the k-th decoded stroke.
 
-    This clean form only survives on pages with little/no handwriting recognition;
-    once strokes are recognised as text the section becomes a word/char tree that
-    reuses the same id space.  We therefore accept the parse only when it yields an
-    exact permutation of every stroke (cross-checked against point counts), and
-    return ``None`` otherwise so the caller can fall back.
+    Each canonical tuple carries a checksum: ``ref`` equals the range's last
+    stroke's ``point_count - 1`` (+3 for type-B strokes, whose 3 trailing pen-up
+    samples the device counts but we truncate).  We require the union to cover
+    every decoded stroke exactly and most checksums to agree, otherwise return
+    ``None`` so the caller can fall back.
     """
     n = len(strokes)
-    point_counts = [len(s.points) for s in strokes]
-    section = data[recog_start:]
-    marker_offsets = [m.start() for m in re.finditer(re.escape(_RECOG_MARKER), section)]
-    if not marker_offsets:
+    pcm = [len(s.points) - 1 for s in strokes]
+
+    by_style: dict[tuple[str, int, int], list[tuple[int, int, int | None]]] = {}
+    for ranges, name in _iter_recog_entries(data[recog_start:]):
+        if not _STYLE_NAME_RE.match(name):
+            continue
+        m = _LABEL_RE.match(name)
+        if m is None:
+            continue
+        style = (m.group(1).decode("ascii"), int(m.group(2)), int(m.group(3)))
+        seen = by_style.setdefault(style, [])
+        for r in ranges:
+            if r not in seen:
+                seen.append(r)
+
+    if not by_style:
         return None
-    bounds = marker_offsets + [len(section)]
+
+    ids: set[int] = set()
+    for ranges in by_style.values():
+        for first, last, _ in ranges:
+            ids.update(range(first, last + 1))
+    if len(ids) != n:
+        return None
+    idx_of = {node_id: k for k, node_id in enumerate(sorted(ids))}
 
     assigned: dict[int, tuple[str, int, int]] = {}
-    for k, start in enumerate(marker_offsets):
-        seg = section[start + len(_RECOG_MARKER) : bounds[k + 1]]
-        records: list[tuple[int, int, str]] = []  # (ref_id, B, name)
-        o = 0
-        while o < len(seg) - 4:
-            if seg[o : o + 2] == b"\x05\xff" and o >= 12:
-                ref_id = struct.unpack_from("<H", seg, o + 2)[0]
-                _a, _t, b = struct.unpack_from("<III", seg, o - 12)
-                records.append((ref_id, b, _ascii_name_at(seg, o)))
-                o += 4
-            else:
-                o += 1
+    checks = hits = 0
+    for style, ranges in by_style.items():
+        for first, last, ref in ranges:
+            for node_id in range(first, last + 1):
+                k = idx_of[node_id]
+                if assigned.get(k, style) != style:
+                    return None  # two styles claim one stroke: misparse
+                assigned[k] = style
+            if ref is not None:
+                checks += 1
+                if 0 <= ref - pcm[idx_of[last]] <= 6:
+                    hits += 1
 
-        label_pos = next(
-            (i for i, r in enumerate(records) if _STYLE_NAME_RE.match(r[2].encode())),
-            None,
-        )
-        if label_pos is None:
-            return None
-        m = _LABEL_RE.match(records[label_pos][2].encode())
-        if m is None:
-            return None
-        style = (m.group(1).decode("ascii"), int(m.group(2)), int(m.group(3)))
-
-        for ref_id, b, _name in records[: label_pos + 1]:
-            if not (0 <= b < n) or point_counts[b] - 1 != ref_id:
-                return None
-            if assigned.get(b, style) != style:
-                return None
-            assigned[b] = style
-
-    if set(assigned) != set(range(n)):
+    if checks and hits * 2 < checks:
         return None
     return assigned
 
@@ -213,15 +279,10 @@ def _vote_partition(
 def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) -> None:
     """Parse per-stroke style labels from the recognition section and apply to strokes.
 
-    Each ``active-pen-input`` group is one pen session.  Simple pages have one
-    session per stroke, so #labels == #strokes and the mapping is 1:1 (correct).
-
-    On complex pages a session spans many strokes and the per-stroke partition is
-    NOT recoverable from the recognition section (the reference records overlap
-    across groups; stroke headers carry no group tag — see FORMAT.md).  In that
-    case we assign a single dominant style (see :func:`_dominant_style`) to every
-    stroke.  This is a deliberate heuristic, superseded only once the page.bdom
-    stroke→style mapping is reverse-engineered.
+    Primary path: the exact node-id-range partition from the style entries (see
+    :func:`_parse_style_partition`).  Fallbacks, in order: 1:1 positional mapping
+    when #labels == #strokes (simple pages, one pen session per stroke), then a
+    dominant style with voted highlighter overrides.
     """
     section = data[recog_start:]
     stroke_styles: list[tuple[str, int, int]] = []
@@ -232,18 +293,18 @@ def _apply_recog_labels(strokes: list[Stroke], data: bytes, recog_start: int) ->
     if not stroke_styles:
         return
 
-    if len(stroke_styles) == len(strokes):
-        # One pen session per stroke: 1:1 positional mapping is exact.
-        for stroke, (tool, w_idx, c_idx) in zip(strokes, stroke_styles, strict=True):
-            stroke.tool = tool
-            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
-        return
-
-    # Exact per-stroke partition recovered from the style markers (non-text pages).
+    # Exact per-stroke partition recovered from the style entries' node-id ranges.
     partition = _parse_style_partition(strokes, data, recog_start)
     if partition is not None:
         for i, stroke in enumerate(strokes):
             tool, w_idx, c_idx = partition[i]
+            stroke.tool = tool
+            stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
+        return
+
+    if len(stroke_styles) == len(strokes):
+        # One pen session per stroke: 1:1 positional mapping is exact.
+        for stroke, (tool, w_idx, c_idx) in zip(strokes, stroke_styles, strict=True):
             stroke.tool = tool
             stroke.width_mm, stroke.color = _style_from_label(tool, w_idx, c_idx)
         return
@@ -292,14 +353,19 @@ def decode_ink(data: bytes) -> list[Stroke]:
         ay = struct.unpack_from("<f", data, 193)[0]
         n = struct.unpack_from("<H", data, 203)[0]
         cursor = 213
-        if n > 0 and not (math.isnan(ax) or math.isnan(ay)):
-            data_end = cursor + n * 5
-            if data_end <= recog_start:
-                s0 = _decode_freedraw(data, cursor, n, ax, ay)
-                # Reject if any point is implausibly far off-page (corrupted metadata).
-                if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
-                    strokes.append(s0)
-        cursor += n * 5
+        if n > 0 and not (math.isnan(ax) or math.isnan(ay)) and cursor + n * 5 <= recog_start:
+            s0 = _decode_freedraw(data, cursor, n, ax, ay)
+            # Reject if any point is implausibly far off-page (corrupted metadata).
+            if s0.points and all(-20 <= p.x <= 300 and -20 <= p.y <= 300 for p in s0.points):
+                strokes.append(s0)
+            cursor += n * 5
+        else:
+            # Metadata-layout first stroke is absent/garbage (NaN anchor or an n that
+            # overruns the stroke region).  Some captures instead place a compact
+            # 0x490c header *inside* the metadata block (header start as early as
+            # byte 187), so begin the magic scan just after the stroke-count field
+            # rather than at 213.
+            cursor = 177
 
     # Remaining strokes: scan forward for compact headers.  Two header types share
     # the same 0x490c magic marker:

@@ -191,6 +191,14 @@ holds a dot/text stroke (not a freedraw stroke). In that case:
 compact-header freedraw strokes. After decoding the dot stroke, continue scanning
 for compact headers starting at byte `197 + count × 8` rather than returning early.
 
+**Early-header layout**: some captures skip the metadata-block first stroke
+entirely and place the first stroke's compact `0x490c` header *inside* the
+45-byte metadata block — observed header starts at bytes 187 and 203 (magic at
+203/219), leaving NaN or garbage in the anchor/N fields above.  Detection: the
+metadata first stroke is absent/invalid (NaN anchor, or `213 + N₁×5` overruns
+the recognition boundary); in that case begin the compact-header magic scan at
+byte 177 instead of 213.
+
 ### Stroke coordinate data (bytes 213+)
 
 #### Freedraw strokes (block-layout delta encoding) ✓
@@ -334,60 +342,61 @@ Follows all stroke data. Structure (observed, partially confirmed):
    inside the recognition section.
 
 2. Label `active-pen-input` (16 bytes, already consumed by the boundary marker)
-3. Binary entries.  The corrected entry layout (from hexdumps of effectiveslop
-   `qkaosuum`/`ttohctmp`) is a stream of 16-byte reference records plus named
-   entries:
+3. Binary entries.  The section is a **uniform stream of entries** — the 23-byte
+   "marker" itself is just an entry whose name is `active-pen-input`.  Entry
+   grammar (cracked 2026-06-10 against four ground-truth captures):
 
    ```
-   Reference record (16 bytes), repeated:
-     u32-LE  A          (index-like field; see caveat)
-     u32-LE  0x00000003 (constant type tag)
-     u32-LE  B          (index-like field)
-     2 bytes 0x05 0xFF  typed-ref marker
-     u16-LE  ref_id     (entry id, e.g. 0x1f, 0x3c…)
+   entry := count:u32-LE  tuple{count}  body
 
-   Named entry:
-     u32-LE  0x00000001
-     u32-LE  0x00000003
-     u32-LE  <val>
-     2 bytes 0x05 0xFF
-     u16-LE  ref_id
-     u32-LE  <val>
+   tuple (16 bytes, canonical form):
+     u32-LE  0x00000003   type tag
+     u32-LE  first        node id, range start
+     2 bytes 0x05 0xFF    typed-ref marker
+     u16-LE  ref          checksum (see below)
+     u32-LE  last         node id, range end (inclusive)
+
+   body (named entry):
      u32-LE  0
-     u32-LE  0x0000000c
-     u32-LE  entry_id   (increments across the section)
+     u32-LE  id2          class tag (0x0c style label, 0x67 tree, 0x64 text…)
+     u32-LE  entry_id     increments across the section
      u32-LE  0
      u32-LE  name_len
-     <name_len bytes>   ASCII name
+     <name_len bytes>     ASCII name
+   body (JSON payload):
+     u32-LE  json_len     (non-zero)
+     <json_len bytes>     JSON text (DWShape / DWTagId / DWLabel / .STYLE values)
    ```
 
-   `05 ff` is a typed-reference marker; the trailing `u16 ref_id` points at a
-   stroke/point set.  In the simplest real file (`one horizontal line.nebo`, one
-   stroke of N=182 points) **every** entry — `LAYOUT_STROKES`, `INPUT`,
-   `NON_TEXT_STROKES`, `DIAGRAM`, and the `ballpoint-1-0` style label — references
-   `05 ff <181>`, i.e. **N-1 = the whole stroke/point set**.  This `181 = N-1`
-   value also recurs throughout the section, which is why changing the stroke
-   sample count N without rebuilding the recognition section makes the device
-   **reject the file** (see *Synthetic writing / validation*).  The per-page JSON
-   blob's `DWTagId` matches one of these entry ids.
+   Rare variant tuples use other type/ref tags (e.g. `07 …` / `01 …`) but keep
+   `first`/`last` at the same offsets.
 
-   **Per-stroke style labels ✓**: each style marker emits one
-   `<tool>-<width_idx>-<color_idx>` named entry giving that style's pen.
+   **Style → stroke partition ✓ (cracked)**: each distinct pen style emits one
+   entry named `<tool>-<width_idx>-<color_idx>` whose tuples are **node-id
+   ranges** listing exactly that style's strokes.  Node ids enumerate the page's
+   recognition-tree nodes: stroke leaves get consecutive ids in draw order, but
+   interleaved non-stroke nodes (text/diagram containers) leave gaps, and the
+   base offset varies per page (0 on simple captures, 5 on one 9-stroke grid).
+   The mapping is: take the union of all style entries' ranges — it covers the
+   stroke ids exactly — sort it, and the k-th smallest id is the k-th decoded
+   stroke.  Verified on: black/gray/black 3-stroke (non-contiguous ranges
+   `[0,0],[2,2]` vs `[1,1]`), a 3x3 grid of black-brush/gray-brush/highlighter
+   rows, alternating black/gray words (black = `[1..6],[14..19]`, gray =
+   `[8..9],[11..12]`), and a 220-stroke slide whose 3 styles' ranges total
+   exactly 220.
 
-   **Style → stroke partition is NOT recovered yet (?)**: which strokes belong to
-   each style is the open problem on mixed pages.  The style label's own `05 ff`
-   id is `N-1` for a single stroke but, on multi-stroke pages, takes values that do
-   not cleanly index or partition the strokes (e.g. `wydyrpmc` 181 strokes:
-   `brush-2-0` ids 16/24, `highlighter-4-4` id 488).  The reference records also
-   repeat and overlap across styles, and the compact stroke headers carry only an
-   incrementing offset/id, not a style tag.  Until this is cracked (via 2-colour
-   probe captures or the `page.bdom` node tree), the decoder assigns a single
-   **dominant** style to all strokes when #labels < #strokes — the darkest colour,
-   preferring a non-highlighter tool (`_dominant_style` in `src/nebo/ink.py`).
-   This avoids the failure where a near-white `highlighter-4-4` style is chosen and
-   the whole page renders invisible.  Per-stroke colour on genuinely mixed pages
-   (verified real: one page has 38k black + 51k gray-134 ink pixels) is still
-   approximate.
+   `ref` is a per-range checksum: the **last** stroke's `point_count − 1`, plus 3
+   for type-B strokes (the device counts 3 trailing pen-up samples that the
+   decoder's footer-truncation drops; type-F strokes match exactly).  In the
+   simplest file (1 stroke, N=182) every entry references `05 ff <181> = N−1`,
+   which is why changing N without rebuilding the recognition section makes the
+   device **reject the file** (see *Synthetic writing / validation*).
+
+   The decoder (`_parse_style_partition` in `src/nebo/ink.py`) accepts the
+   partition only when the range union covers every decoded stroke exactly and
+   most checksums agree; otherwise it falls back to a 1:1 positional map
+   (#labels == #strokes) and finally to a dominant-style heuristic with voted
+   highlighter overrides.
 
    Observed tool types:
    | Tool | Description |
@@ -419,8 +428,7 @@ Follows all stroke data. Structure (observed, partially confirmed):
 
    **Complex pages**: a page emits one style label per *distinct* style, so when
    one style covers many strokes there are far fewer labels than strokes.  The
-   decoder uses a 1:1 positional map only when #labels == #strokes, else the
-   dominant-style heuristic above (see the style→stroke caveat).
+   node-id-range partition above resolves these exactly.
 
    Other labels in the section (uppercase, no digit suffix) are document-level:
    `LAYOUT_STROKES`, `INPUT`, `NON_TEXT_STROKES`, `DIAGRAM`.

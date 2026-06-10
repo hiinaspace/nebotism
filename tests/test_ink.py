@@ -128,3 +128,47 @@ class TestStylePartition:
     def test_middle_stroke_gray(self):
         strokes = self._strokes()
         assert strokes[1].color == (134, 134, 134, 255)
+
+
+class TestEarlyHeaderLayout:
+    """Some captures place the first stroke's compact 0x490c header *inside* the
+    45-byte metadata block (start as early as byte 187), leaving garbage in the
+    metadata's anchor/N fields.  These pages used to decode as 0 strokes."""
+
+    def test_9strokes_decodes(self):
+        assert len(decode_ink(read_bink("9strokes.nebo", "tbjattph"))) == 9
+
+    def test_words_decodes(self):
+        assert len(decode_ink(read_bink("words alternating.nebo", "icbymfxe"))) == 16
+
+
+class TestStyleRangePartition:
+    """3x3 grid drawn left-to-right top-to-bottom: rows are black brush, light-gray
+    brush, highlighter.  The style entries' node-id ranges must map back to draw
+    order (k-th smallest covered id = k-th stroke)."""
+
+    def _strokes(self):
+        return decode_ink(read_bink("9strokes.nebo", "tbjattph"))
+
+    def test_row1_black_brush(self):
+        strokes = self._strokes()
+        for s in strokes[0:3]:
+            assert (s.tool, s.color) == ("brush", (0, 0, 0, 255))
+
+    def test_row2_gray_brush(self):
+        strokes = self._strokes()
+        for s in strokes[3:6]:
+            assert (s.tool, s.color) == ("brush", (218, 218, 218, 255))
+
+    def test_row3_highlighter(self):
+        strokes = self._strokes()
+        for s in strokes[6:9]:
+            assert s.tool == "highlighter"
+
+    def test_alternating_words(self):
+        """black/gray/black words: non-contiguous ranges for the black style."""
+        strokes = decode_ink(read_bink("words alternating.nebo", "icbymfxe"))
+        blacks = {i for i, s in enumerate(strokes) if s.color == (0, 0, 0, 255)}
+        grays = {i for i, s in enumerate(strokes) if s.color == (218, 218, 218, 255)}
+        assert blacks == set(range(0, 6)) | set(range(10, 16))
+        assert grays == set(range(6, 10))
