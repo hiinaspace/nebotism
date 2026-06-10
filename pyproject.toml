@@ -9,8 +9,8 @@ description = "Open tools for inspecting and converting Kobo/MyScript .nebo note
 authors = [{ name = "Hiina", email = "hiina@hiina.space" }]
 requires-python = ">=3.11"
 dependencies = [
-    "kaitaistruct>=0.10",
     "click>=8.0",
+    "pillow>=10.0",
 ]
 
 [project.scripts]
@@ -38,7 +38,3 @@ quote-style = "double"
 [tool.hatch.build.targets.wheel]
 packages = ["src/nebo"]
 
-[dependency-groups]
-dev = [
-    "pillow>=12.2.0",
-]

@@ -63,7 +63,12 @@ def page_to_svg(page: Page, geometry: DeviceGeometry, rotate: int = 0) -> str:
         }[rotate]
         parent = ET.SubElement(root, "g", transform=transform)
 
-    for stroke in page.strokes:
+    # Highlighter first so it sits behind the ink, as on the device (it is
+    # opaque at its palette gray, not translucent).
+    ordered = [s for s in page.strokes if s.tool == "highlighter"] + [
+        s for s in page.strokes if s.tool != "highlighter"
+    ]
+    for stroke in ordered:
         if len(stroke.points) < 2:
             # Single-point stroke: render as a small circle.
             if stroke.points:
@@ -86,9 +91,7 @@ def page_to_svg(page: Page, geometry: DeviceGeometry, rotate: int = 0) -> str:
         ET.SubElement(
             parent,
             "path",
-            d=" ".join(d_parts),
-            fill="none",
-            **_stroke_css(stroke),
+            {"d": " ".join(d_parts), "fill": "none", **_stroke_css(stroke)},
         )
 
     ET.indent(root, space="  ")

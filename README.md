@@ -55,14 +55,22 @@ increments (the file stores no orientation metadata, so landscape notebooks
 need it). `--dpi` sets the PNG resolution (default ≈517, matching the
 device's own PNG export).
 
+#### SVG limitations
+
+SVG strokes are plain constant-width round-cap paths. Pressure-modulated brush
+width, the calligraphic nib angle, and stroke-end tapers are PNG-only. The
+pressure-sweep sample (one brush stroke, pressed progressively harder), both ways:
+
+|  |  |
+| --- | --- |
+| `--to png` | ![pressure sweep, png render](docs/examples/pressure-sweep-png.png) |
+| `--to svg` | ![pressure sweep, svg render](docs/examples/pressure-sweep-svg.png) |
+
 ## Format documentation
 
 `FORMAT.md` is the canonical human/agent-readable specification for the `.nebo`
 container and its `BDOM`/`BINK` binary formats. It is intended to let implementers
 write parsers in other languages without reading this Python source.
-
-Kaitai Struct specs (`.ksy`) for both formats are in `specs/`. These are executable
-subsets of `FORMAT.md` useful as cross-language parser generators.
 
 ## Development
 

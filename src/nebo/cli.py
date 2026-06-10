@@ -67,7 +67,11 @@ def inspect(path: str, as_json: bool) -> None:
 
 
 # PIL's Transpose.ROTATE_* constants are counter-clockwise.
-_PNG_ROTATE = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
+_PNG_ROTATE = {
+    90: Image.Transpose.ROTATE_270,
+    180: Image.Transpose.ROTATE_180,
+    270: Image.Transpose.ROTATE_90,
+}
 
 
 @cli.command()

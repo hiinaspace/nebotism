@@ -42,11 +42,11 @@ def _make_ellipse_stamp(
     draw = ImageDraw.Draw(img)
     cx = cy = size_os // 2
     draw.ellipse([cx - a_os, cy - b_os, cx + a_os, cy + b_os], fill=color)
-    img = img.rotate(angle_deg, resample=Image.BICUBIC, expand=False)
+    img = img.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=False)
     final = size_os // oversample
     if final < 2:
         final = 2
-    return img.resize((final, final), Image.LANCZOS)
+    return img.resize((final, final), Image.Resampling.LANCZOS)
 
 
 def _make_round_stamp(
@@ -59,7 +59,7 @@ def _make_round_stamp(
     img = Image.new("RGBA", (d_os, d_os), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.ellipse([0, 0, d_os - 1, d_os - 1], fill=color)
-    return img.resize((d, d), Image.LANCZOS)
+    return img.resize((d, d), Image.Resampling.LANCZOS)
 
 
 def _build_stamp(key: _StampKey, px_per_mm: float) -> tuple[Image.Image, float]:

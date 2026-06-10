@@ -105,8 +105,6 @@ literals (u32(8) + 8 lowercase bytes).
 **Page ID extraction (reliable heuristic)**: scan the node tree for the
 byte pattern `08 00 00 00 [a-z]{8}`. Matches appear in document page order.
 
-The formal Kaitai spec is in `specs/nebo_bdom.ksy`.
-
 ---
 
 ## BINK — binary ink

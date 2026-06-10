@@ -7,9 +7,19 @@ from pathlib import Path
 import pytest
 
 from nebo.container import load_document
+from nebo.model import Page, Point, Stroke
 from nebo.render.svg import page_to_svg
 
 SAMPLES = Path(__file__).parent.parent / "samples"
+
+
+def test_highlighter_drawn_behind_ink():
+    pen = Stroke([Point(0, 0), Point(10, 0)], color=(0, 0, 0, 255), tool="ballpoint")
+    marker = Stroke([Point(0, 0), Point(10, 0)], color=(134, 134, 134, 255), tool="highlighter")
+    page = Page(page_id="testpage", strokes=[pen, marker])
+    doc = load_document(str(SAMPLES / "one horizontal line.nebo"))
+    svg = page_to_svg(page, doc.geometry)
+    assert svg.index('stroke="#868686"') < svg.index('stroke="#000000"')
 
 
 class TestSvgRotate:
